@@ -227,7 +227,12 @@ async fn prepare_installer_loader(
     // Extract any bundled `maven/...` files into `libraries/`.
     let libs_dir = paths.libraries_dir();
     let entry_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_owned()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.into_owned()))
+        })
         .collect();
 
     for name in entry_names {

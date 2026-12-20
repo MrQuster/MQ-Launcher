@@ -232,7 +232,14 @@ pub fn validate_zip_archive_with_limits<R: Read + std::io::Seek>(
                 "failed to read ZIP central directory entry {idx}: {err}"
             ))
         })?;
-        let raw_name = entry.name().to_owned();
+        let raw_name = entry
+            .name()
+            .map_err(|err| {
+                MqError::Archive(format!(
+                    "invalid ZIP entry name {idx} in central directory: {err}"
+                ))
+            })?
+            .into_owned();
         let unix_mode = entry.unix_mode();
         if entry.is_symlink() {
             return Err(MqError::ZipSlip { entry: raw_name });
@@ -355,7 +362,15 @@ where
             ))
         })?;
 
-        let raw_name = entry.name().to_owned();
+        let raw_name = entry
+            .name()
+            .map_err(|err| {
+                MqError::Archive(format!(
+                    "invalid ZIP entry name {idx} in '{}': {err}",
+                    zip_path.display()
+                ))
+            })?
+            .into_owned();
         let unix_mode = entry.unix_mode();
         let compressed_size = entry.compressed_size();
         if entry.is_symlink() {

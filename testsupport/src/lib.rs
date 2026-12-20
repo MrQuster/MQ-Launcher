@@ -452,7 +452,7 @@ mod tests {
         let mut found_slip = false;
         for i in 0..evil_zip.len() {
             let entry = evil_zip.by_index(i).unwrap();
-            if entry.name() == "overrides/../../etc/passwd" {
+            if matches!(entry.name().as_deref(), Ok("overrides/../../etc/passwd")) {
                 assert!(entry.enclosed_name().is_none());
                 found_slip = true;
             }

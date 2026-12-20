@@ -491,15 +491,16 @@ pub fn restore_world(
         let entry = archive
             .by_index_raw(i)
             .map_err(|e| MqError::Archive(format!("corrupted entry in backup ZIP: {e}")))?;
-        let raw_name = entry.name();
+        let raw_name = entry
+            .name()
+            .map_err(|e| MqError::Archive(format!("invalid entry name in backup ZIP: {e}")))?
+            .into_owned();
         if entry.is_symlink()
             || entry
                 .unix_mode()
                 .is_some_and(|m| (m & 0o170000) == 0o120000)
         {
-            return Err(MqError::ZipSlip {
-                entry: raw_name.to_owned(),
-            });
+            return Err(MqError::ZipSlip { entry: raw_name });
         }
         let has_windows_drive = raw_name.len() >= 2
             && raw_name.as_bytes()[0].is_ascii_alphabetic()
@@ -509,15 +510,11 @@ pub fn restore_world(
             || raw_name.starts_with('/')
             || raw_name.starts_with('\\')
         {
-            return Err(MqError::ZipSlip {
-                entry: raw_name.to_owned(),
-            });
+            return Err(MqError::ZipSlip { entry: raw_name });
         }
         let normalized = raw_name.replace('\\', "/");
         if normalized.split('/').any(|seg| seg == ".." || seg == ".") {
-            return Err(MqError::ZipSlip {
-                entry: raw_name.to_owned(),
-            });
+            return Err(MqError::ZipSlip { entry: raw_name });
         }
         let uncomp = entry.size();
         if uncomp > MAX_RESTORE_ENTRY_BYTES {
@@ -574,17 +571,17 @@ fn extract_archive_to_staging_bounded<R: Read + std::io::Seek>(
             .by_index(i)
             .map_err(|e| MqError::Archive(format!("corrupted entry in backup ZIP: {e}")))?;
 
+        let raw_name = entry
+            .name()
+            .map_err(|e| MqError::Archive(format!("invalid entry name in backup ZIP: {e}")))?
+            .into_owned();
         if entry.is_symlink()
             || entry
                 .unix_mode()
                 .is_some_and(|m| (m & 0o170000) == 0o120000)
         {
-            return Err(MqError::ZipSlip {
-                entry: entry.name().to_owned(),
-            });
+            return Err(MqError::ZipSlip { entry: raw_name });
         }
-
-        let raw_name = entry.name().to_owned();
         let normalized = raw_name.replace('\\', "/");
         let trimmed = normalized.trim_end_matches('/');
         if trimmed.is_empty() {

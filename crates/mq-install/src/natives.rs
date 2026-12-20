@@ -67,7 +67,10 @@ pub async fn extract_natives_archives(
                         MqError::Archive(format!("failed to read ZIP entry {i}: {e}"))
                     })?;
 
-                    let raw_name = entry.name().to_string();
+                    let raw_name = entry
+                        .name()
+                        .map_err(|e| MqError::Archive(format!("invalid ZIP entry name {i}: {e}")))?
+                        .into_owned();
 
                     // Directory entries don't need extraction
                     if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {

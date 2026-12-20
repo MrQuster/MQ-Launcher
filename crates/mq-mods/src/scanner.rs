@@ -707,7 +707,10 @@ fn read_zip_entry_bytes<R: Read + Seek>(
         let Ok(entry) = archive.by_index(i) else {
             continue;
         };
-        let norm_owned = entry.name().replace('\\', "/");
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let norm_owned = raw_name.replace('\\', "/");
         let norm = norm_owned.trim_start_matches("./").trim_start_matches('/');
         if candidates
             .iter()
@@ -1539,10 +1542,13 @@ fn collect_embedded_jij_ids<R: Read + Seek>(
         let Ok(entry) = archive.by_index(i) else {
             continue;
         };
-        if entry.is_dir() || entry.name().ends_with('/') || entry.name().ends_with('\\') {
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
             continue;
         }
-        let norm_owned = entry.name().replace('\\', "/");
+        let norm_owned = raw_name.replace('\\', "/");
         let norm = norm_owned
             .trim_start_matches("./")
             .trim_start_matches('/')

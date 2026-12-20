@@ -16,7 +16,7 @@
 [![Downloads](https://img.shields.io/github/downloads/MrQuster/MQ-Launcher/total?style=for-the-badge&color=2B614F&labelColor=14171D&label=Downloads)](https://github.com/MrQuster/MQ-Launcher/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/MrQuster/MQ-Launcher/ci.yml?style=for-the-badge&color=3E4759&labelColor=14171D&label=CI)](https://github.com/MrQuster/MQ-Launcher/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-3E4759?style=for-the-badge&labelColor=14171D)](#installation)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-3E4759?style=for-the-badge&labelColor=14171D)](#building-from-source)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-3E4759?style=for-the-badge&labelColor=14171D)](#building-from-source)
 
 [Русский](README.md) · **English**
 
@@ -143,9 +143,9 @@ Further reading: [SECURITY.md](docs/SECURITY.md) · [PRIVACY.md](docs/PRIVACY.md
 ## Building from Source
 
 <details>
-<summary>Developer instructions (Rust 1.80+)</summary>
+<summary>Developer instructions (Rust 1.89+)</summary>
 
-Requires Rust toolchain `1.80+` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)).
+Requires Rust toolchain `1.89+` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)).
 
 ```bash
 # 1. Clone repository

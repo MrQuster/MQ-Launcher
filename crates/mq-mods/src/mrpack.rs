@@ -276,10 +276,16 @@ fn collect_zip_prefix_rel_paths(
                 mrpack_path.display()
             ))
         })?;
-        if entry.is_dir() || entry.name().ends_with('/') || entry.name().ends_with('\\') {
+        let raw_name = entry.name().map_err(|err| {
+            MqError::Archive(format!(
+                "invalid ZIP entry name {idx} in '{}': {err}",
+                mrpack_path.display()
+            ))
+        })?;
+        if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
             continue;
         }
-        let norm = entry.name().replace('\\', "/");
+        let norm = raw_name.replace('\\', "/");
         for prefix in prefixes {
             let p_clean = prefix.trim_matches('/');
             let p_slash = format!("{p_clean}/");

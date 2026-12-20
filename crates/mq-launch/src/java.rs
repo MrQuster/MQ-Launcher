@@ -1091,7 +1091,10 @@ fn safe_extract_zip(archive_bytes: &[u8], dest_dir: &Path) -> MqResult<()> {
             .by_index(i)
             .map_err(|e| MqError::Internal(format!("failed to read zip entry: {e}")))?;
 
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| MqError::Internal(format!("invalid zip entry name: {e}")))?
+            .into_owned();
         if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
             continue;
         }

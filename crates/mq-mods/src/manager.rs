@@ -916,7 +916,10 @@ pub async fn apply_modpack_update(
         {
             continue;
         }
-        let raw_name = file.name().to_string();
+        let raw_name = file
+            .name()
+            .map_err(|e| MqError::Archive(format!("invalid zip entry name: {e}")))?
+            .into_owned();
         let normalized = raw_name.replace('\\', "/");
 
         let rel_path = if let Some(stripped) = normalized.strip_prefix("overrides/") {

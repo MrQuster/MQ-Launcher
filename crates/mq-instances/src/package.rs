@@ -439,7 +439,10 @@ pub fn import_instance_archive_detailed(
         let entry = archive
             .by_index_raw(idx)
             .map_err(|e| MqError::Archive(format!("corrupt entry {idx} in ZIP: {e}")))?;
-        let raw_name = entry.name().to_owned();
+        let raw_name = entry
+            .name()
+            .map_err(|e| MqError::Archive(format!("invalid entry name {idx} in ZIP: {e}")))?
+            .into_owned();
         if entry.is_symlink() {
             return Err(MqError::ZipSlip { entry: raw_name });
         }
@@ -594,7 +597,10 @@ pub fn import_instance_archive_detailed(
                     .by_index(i)
                     .map_err(|e| MqError::Archive(format!("corrupt entry in ZIP: {e}")))?;
 
-                let raw_name = entry.name().to_owned();
+                let raw_name = entry
+                    .name()
+                    .map_err(|e| MqError::Archive(format!("invalid entry name in ZIP: {e}")))?
+                    .into_owned();
                 let unix_mode = entry.unix_mode();
                 let comp_size = entry.compressed_size();
                 if entry.is_symlink() {

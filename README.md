@@ -16,7 +16,7 @@
 [![Downloads](https://img.shields.io/github/downloads/MrQuster/MQ-Launcher/total?style=for-the-badge&color=2B614F&labelColor=14171D&label=Downloads)](https://github.com/MrQuster/MQ-Launcher/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/MrQuster/MQ-Launcher/ci.yml?style=for-the-badge&color=3E4759&labelColor=14171D&label=CI)](https://github.com/MrQuster/MQ-Launcher/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-3E4759?style=for-the-badge&labelColor=14171D)](#установка)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-3E4759?style=for-the-badge&labelColor=14171D)](#сборка-из-исходников)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-3E4759?style=for-the-badge&labelColor=14171D)](#сборка-из-исходников)
 
 **Русский** · [English](README.en.md)
 
@@ -143,9 +143,9 @@ curl -fsSL https://github.com/MrQuster/MQ-Launcher/releases/latest/download/inst
 ## Сборка из исходников
 
 <details>
-<summary>Инструкция для разработчиков (Rust 1.80+)</summary>
+<summary>Инструкция для разработчиков (Rust 1.89+)</summary>
 
-Требуется инструментарий Rust (`1.80+`, зафиксирован в [`rust-toolchain.toml`](rust-toolchain.toml)).
+Требуется инструментарий Rust (`1.89+`, зафиксирован в [`rust-toolchain.toml`](rust-toolchain.toml)).
 
 ```bash
 # 1. Клонирование репозитория
