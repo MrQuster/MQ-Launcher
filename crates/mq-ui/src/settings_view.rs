@@ -6,16 +6,21 @@ use mq_core::{BackgroundStyle, GuiBackend, LaunchAction, ThemeConfig, ThemePrese
 use mq_meta::{find_mc_locale, search_mc_locales};
 
 use crate::components::registry::{register_widget, ElementKind, ElementMeta};
+use crate::components::{segmented_switch, SegmentedOption};
 use crate::i18n::{tr, Language};
 use crate::state::UiState;
 use crate::theme::{
     apply_theme, blend_color, rgb_to_c32, solid_card_frame_with_config, Tokens, ACCENT_COBALT,
     CALM_ACCENT_PRESETS, RADIUS_TAG,
 };
-use crate::theme_styles::{show_themed_card, ThemeStyleParams};
+use crate::theme_styles::{
+    is_inside_glass_panel, paint_glass_fill_pill, paint_glass_lens, paint_glass_panel_ex,
+    paint_thick_glass_slab, pop_split_compare_x, push_split_compare_x, show_themed_card,
+    ThemeStyleParams,
+};
 use crate::widgets::{
-    accent_button, primary_emerald_button, secondary_glass_button, smooth_toggle, tag_pill,
-    version_badge, VectorIcon,
+    accent_button, paint_vector_icon, primary_emerald_button, secondary_glass_button,
+    smooth_toggle, tag_pill, version_badge, VectorIcon,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,7 +48,14 @@ impl SettingsSection {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GlassCompareMode {
+    #[default]
+    Glass,
+    Split,
+    Blur,
+}
+
 pub struct SettingsView {
     pub active_section: Option<SettingsSection>,
     pub theme_export_path: String,
@@ -57,6 +69,189 @@ pub struct SettingsView {
     pub available_update: Option<mq_update::ReleaseAssetInfo>,
     pub confirm_uninstall: bool,
     pub uninstall_purge_data: bool,
+    pub glass_compare_mode: GlassCompareMode,
+    pub glass_split_frac: f32,
+    pub(crate) preview_toggle: bool,
+    pub(crate) preview_slider: f32,
+    pub(crate) preview_seg: u8,
+}
+
+impl Default for SettingsView {
+    fn default() -> Self {
+        Self {
+            active_section: None,
+            theme_export_path: String::new(),
+            theme_import_path: String::new(),
+            mc_locale_search: String::new(),
+            mc_locale_dropdown_open: false,
+            update_check_result: None,
+            is_checking_update: false,
+            is_downloading_update: false,
+            update_progress: 0.0,
+            available_update: None,
+            confirm_uninstall: false,
+            uninstall_purge_data: false,
+            glass_compare_mode: GlassCompareMode::Glass,
+            glass_split_frac: 0.5,
+            preview_toggle: true,
+            preview_slider: 68.0,
+            preview_seg: 0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn liquid_glass_slider(
+    ui: &mut Ui,
+    id_source: impl std::hash::Hash,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &str,
+    tokens: &Tokens,
+    style: &ThemeStyleParams,
+    width: f32,
+) -> egui::Response {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(f32::EPSILON);
+    let clamped_val = if value.is_finite() {
+        (*value).clamp(min, max)
+    } else {
+        min
+    };
+    if (clamped_val - *value).abs() > f32::EPSILON || !value.is_finite() {
+        *value = clamped_val;
+    }
+
+    let id = ui.make_persistent_id(id_source);
+    let track_w = width.max(120.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (rect, mut resp) =
+            ui.allocate_exact_size(Vec2::new(track_w, 28.0), egui::Sense::click_and_drag());
+        let thumb_base = 28.0_f32;
+        let travel = (rect.width() - thumb_base).max(1.0);
+        let travel_left = rect.left() + thumb_base * 0.5;
+
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        if (resp.clicked() || resp.dragged()) && ui.is_enabled() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - travel_left) / travel).clamp(0.0, 1.0);
+                let next = (min + t * span).clamp(min, max);
+                if (next - *value).abs() > 1e-4 {
+                    *value = next;
+                    resp.mark_changed();
+                }
+            }
+        }
+
+        let frac = ((*value - min) / span).clamp(0.0, 1.0);
+        let anim_frac = crate::animation::animate_spring_f32(
+            ui.ctx(),
+            id.with("frac"),
+            frac,
+            crate::animation::SpringConfig::liquid_glass(),
+        )
+        .clamp(0.0, 1.0);
+        let disp_frac = if resp.dragged() { frac } else { anim_frac };
+        let grab_t = crate::animation::animate_spring_bool(
+            ui.ctx(),
+            id.with("grab"),
+            resp.is_pointer_button_down_on() || resp.dragged(),
+            crate::animation::SpringConfig::liquid_glass(),
+        )
+        .clamp(0.0, 1.0);
+
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let cy = rect.center().y;
+            let track_h = 5.0_f32;
+            let track_rect = egui::Rect::from_min_max(
+                Pos2::new(rect.left(), cy - track_h * 0.5),
+                Pos2::new(rect.right(), cy + track_h * 0.5),
+            );
+            let thumb_cx = travel_left + travel * disp_frac;
+            let fill_rect = egui::Rect::from_min_max(
+                Pos2::new(rect.left(), cy - track_h * 0.5),
+                Pos2::new(thumb_cx.max(rect.left() + track_h), cy + track_h * 0.5),
+            );
+
+            paint_glass_fill_pill(
+                ui.ctx(),
+                p,
+                track_rect,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 72),
+            );
+            if disp_frac > 0.005 {
+                paint_glass_fill_pill(ui.ctx(), p, fill_rect, tokens.accent);
+            }
+
+            let thumb_w = thumb_base + 6.0 * grab_t;
+            let thumb_h = thumb_base + 4.0 * grab_t;
+            let thumb_rect =
+                egui::Rect::from_center_size(Pos2::new(thumb_cx, cy), Vec2::new(thumb_w, thumb_h));
+            let thumb_r = CornerRadius::same((thumb_h * 0.5).round().clamp(6.0, 24.0) as u8);
+            paint_glass_lens(
+                ui.ctx(),
+                p,
+                thumb_rect,
+                thumb_r,
+                style,
+                Color32::TRANSPARENT,
+                12.0,
+                13.0,
+                1.35 + 0.12 * grab_t,
+            );
+        }
+
+        let readout = format!("{:.decimals$}{suffix}", *value);
+        let on_open_stage = !is_inside_glass_panel(ui.ctx());
+        let readout_fg = if on_open_stage {
+            Color32::from_rgb(0xF4, 0xF4, 0xF1)
+        } else {
+            tokens.text_muted
+        };
+        if on_open_stage {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(readout, egui::FontId::monospace(12.0), readout_fg);
+            let (box_rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 20.0), egui::Sense::hover());
+            let text_rect = egui::Rect::from_center_size(box_rect.center(), galley.size());
+            paint_caption_backdrop(
+                ui.painter(),
+                text_rect,
+                style.liquid_glass.backdrop.is_bright(),
+            );
+            ui.painter().galley(text_rect.min, galley, readout_fg);
+        } else {
+            ui.add_sized(
+                Vec2::new(48.0, 20.0),
+                egui::Label::new(
+                    RichText::new(readout)
+                        .color(readout_fg)
+                        .monospace()
+                        .size(12.0),
+                ),
+            );
+        }
+        resp
+    })
+    .inner
+}
+
+fn paint_caption_backdrop(painter: &egui::Painter, text_rect: egui::Rect, is_bright_bg: bool) {
+    let alpha = if is_bright_bg { 165 } else { 110 };
+    painter.rect_filled(
+        text_rect.expand2(Vec2::new(9.0, 3.0)),
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(10, 12, 16, alpha),
+    );
 }
 
 #[inline]
@@ -566,6 +761,433 @@ impl SettingsView {
         let mut style_dirty = false;
         let mut should_save = false;
 
+        let live_tokens = Tokens::from_config(&state.config.theme);
+        let live_style = ThemeStyleParams::from_config(&state.config.theme);
+        if state.config.theme.preset == ThemePreset::LiquidGlass {
+            let is_bright_bg = state.config.theme.liquid_glass.backdrop.is_bright();
+            let header_fg = Color32::from_rgb(0xF4, 0xF4, 0xF1);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                let title_galley = ui.painter().layout_no_wrap(
+                    "Живое превью".to_owned(),
+                    egui::FontId::proportional(14.0),
+                    header_fg,
+                );
+                let (title_rect, _) = ui.allocate_exact_size(
+                    title_galley.size() + Vec2::new(18.0, 8.0),
+                    egui::Sense::hover(),
+                );
+                paint_caption_backdrop(
+                    ui.painter(),
+                    egui::Rect::from_center_size(title_rect.center(), title_galley.size()),
+                    is_bright_bg,
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        title_rect.center().x - title_galley.size().x * 0.5,
+                        title_rect.center().y - title_galley.size().y * 0.5,
+                    ),
+                    title_galley,
+                    header_fg,
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.push_id("lg_compare_mode_seg", |ui| {
+                        let compare_opts = [
+                            SegmentedOption::new(GlassCompareMode::Glass, "Стекло"),
+                            SegmentedOption::new(GlassCompareMode::Split, "Сравнение"),
+                            SegmentedOption::new(GlassCompareMode::Blur, "CSS Blur"),
+                        ];
+                        let _ = segmented_switch(
+                            ui,
+                            &live_tokens,
+                            &mut self.glass_compare_mode,
+                            &compare_opts,
+                        );
+                    });
+                });
+            });
+            ui.add_space(6.0);
+
+            let stage_w = ui.available_width().max(260.0);
+            let row2_two_lines = stage_w < 820.0;
+            let stage_h = if row2_two_lines { 222.0 } else { 176.0 };
+            let (preview_rect, _) =
+                ui.allocate_exact_size(Vec2::new(stage_w, stage_h), egui::Sense::hover());
+
+            let split_x_opt = match self.glass_compare_mode {
+                GlassCompareMode::Glass => None,
+                GlassCompareMode::Blur => Some(f32::INFINITY),
+                GlassCompareMode::Split => {
+                    let frac = self.glass_split_frac.clamp(0.05, 0.95);
+                    Some(preview_rect.left() + preview_rect.width() * frac)
+                }
+            };
+
+            if let Some(sx) = split_x_opt {
+                push_split_compare_x(ui.ctx(), sx);
+            }
+
+            let mut stage_ui = ui.new_child(
+                egui::UiBuilder::new().max_rect(preview_rect.shrink2(Vec2::new(8.0, 6.0))),
+            );
+            {
+                let cx = stage_ui.max_rect().center().x;
+                let pill_rect = egui::Rect::from_center_size(
+                    Pos2::new(cx, preview_rect.top() + 67.0),
+                    Vec2::new(156.0, 54.0),
+                );
+                let pill_resp = stage_ui.interact(
+                    pill_rect,
+                    ui.make_persistent_id("lg_showcase_thick_pill"),
+                    egui::Sense::click(),
+                );
+                if pill_resp.hovered() {
+                    stage_ui
+                        .ctx()
+                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let thick_tint = if is_bright_bg {
+                    Color32::from_rgba_unmultiplied(12, 16, 20, 26)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                paint_thick_glass_slab(
+                    stage_ui.ctx(),
+                    stage_ui.painter(),
+                    pill_rect,
+                    CornerRadius::same(27),
+                    &live_style,
+                    thick_tint,
+                    1.35,
+                    24.0,
+                    pill_resp.id,
+                    true,
+                );
+
+                let cap_text = "3D Thick Glass — наведи и нажми";
+                let cap_galley = stage_ui.painter().layout_no_wrap(
+                    cap_text.to_owned(),
+                    egui::FontId::proportional(11.5),
+                    header_fg,
+                );
+                let cap_rect = egui::Rect::from_center_size(
+                    Pos2::new(cx, pill_rect.bottom() + 14.0),
+                    cap_galley.size(),
+                );
+                paint_caption_backdrop(stage_ui.painter(), cap_rect, is_bright_bg);
+                stage_ui
+                    .painter()
+                    .galley(cap_rect.min, cap_galley, header_fg);
+
+                let controls_top = preview_rect.top() + 124.0;
+                let controls_area = egui::Rect::from_min_max(
+                    Pos2::new(stage_ui.max_rect().left(), controls_top),
+                    Pos2::new(stage_ui.max_rect().right(), preview_rect.bottom() - 6.0),
+                );
+                let mut row_ui = stage_ui.new_child(egui::UiBuilder::new().max_rect(controls_area));
+                row_ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+
+                    let draw_showcase_pill =
+                        |ui: &mut Ui,
+                         id_key: &str,
+                         label: &str,
+                         tint: Color32,
+                         frost_lod: f32,
+                         fg: Color32| {
+                            let font = egui::FontId::proportional(12.5);
+                            let tw = ui
+                                .painter()
+                                .layout_no_wrap(label.to_owned(), font.clone(), fg)
+                                .size()
+                                .x;
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new((tw + 32.0).max(74.0), 36.0),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let anim = crate::animation::animate_interaction(
+                                ui.ctx(),
+                                ui.make_persistent_id(id_key),
+                                resp.hovered(),
+                                resp.is_pointer_button_down_on(),
+                            );
+                            let vis = anim.transform_rect(r);
+                            paint_glass_panel_ex(
+                                ui.ctx(),
+                                ui.painter(),
+                                vis,
+                                CornerRadius::same(18),
+                                &live_style,
+                                tint,
+                                22.0,
+                                20.0,
+                                frost_lod,
+                                anim.hover_t,
+                                true,
+                            );
+                            ui.painter().text(
+                                vis.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                font,
+                                fg,
+                            );
+                        };
+
+                    let clear_tint = if is_bright_bg {
+                        Color32::from_rgba_unmultiplied(8, 10, 12, 56)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let frost_tint = if is_bright_bg {
+                        Color32::from_rgba_unmultiplied(12, 14, 24, 96)
+                    } else {
+                        Color32::from_rgba_unmultiplied(12, 14, 24, 48)
+                    };
+                    draw_showcase_pill(ui, "lg_show_clear", "Clear", clear_tint, 0.0, header_fg);
+                    draw_showcase_pill(ui, "lg_show_frost", "Frost", frost_tint, 2.6, header_fg);
+                    draw_showcase_pill(
+                        ui,
+                        "lg_show_tinted",
+                        "Tinted",
+                        Color32::from_rgba_unmultiplied(255, 104, 46, 115),
+                        0.0,
+                        Color32::from_rgb(0xFF, 0xFE, 0xFA),
+                    );
+
+                    let (icon_rect, icon_resp) =
+                        ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+                    if icon_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let icon_anim = crate::animation::animate_interaction(
+                        ui.ctx(),
+                        ui.make_persistent_id("lg_show_round_icon"),
+                        icon_resp.hovered(),
+                        icon_resp.is_pointer_button_down_on(),
+                    );
+                    let icon_vis = icon_anim.transform_rect(icon_rect);
+                    paint_glass_panel_ex(
+                        ui.ctx(),
+                        ui.painter(),
+                        icon_vis,
+                        CornerRadius::same(19),
+                        &live_style,
+                        clear_tint,
+                        19.0,
+                        19.0,
+                        0.0,
+                        icon_anim.hover_t,
+                        true,
+                    );
+                    paint_vector_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(icon_vis.center(), Vec2::splat(16.0)),
+                        VectorIcon::Settings,
+                        header_fg,
+                    );
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(56.0, 36.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let _ = smooth_toggle(ui, &mut self.preview_toggle);
+                        },
+                    );
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(200.0, 36.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let _ = liquid_glass_slider(
+                                ui,
+                                "lg_preview_slider",
+                                &mut self.preview_slider,
+                                0.0..=100.0,
+                                0,
+                                "%",
+                                &live_tokens,
+                                &live_style,
+                                140.0,
+                            );
+                        },
+                    );
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(200.0, 36.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.push_id("lg_preview_demo_seg", |ui| {
+                                let demo_opts = [
+                                    SegmentedOption::new(0u8, "Дом"),
+                                    SegmentedOption::new(1u8, "Игры"),
+                                    SegmentedOption::new(2u8, "Опции"),
+                                ];
+                                let _ = segmented_switch(
+                                    ui,
+                                    &live_tokens,
+                                    &mut self.preview_seg,
+                                    &demo_opts,
+                                );
+                            });
+                        },
+                    );
+                });
+            }
+
+            if split_x_opt.is_some() {
+                pop_split_compare_x(ui.ctx());
+            }
+
+            if self.glass_compare_mode == GlassCompareMode::Split {
+                let frac = self.glass_split_frac.clamp(0.05, 0.95);
+                let split_x = preview_rect.left() + preview_rect.width() * frac;
+                let knob_center = Pos2::new(split_x, preview_rect.top() + 18.0);
+                let knob_rect = egui::Rect::from_center_size(knob_center, Vec2::splat(36.0));
+                let divider_hit = egui::Rect::from_min_max(
+                    Pos2::new(split_x - 14.0, preview_rect.top()),
+                    Pos2::new(split_x + 14.0, preview_rect.bottom()),
+                );
+
+                let divider_resp = ui.interact(
+                    divider_hit,
+                    ui.make_persistent_id("lg_split_divider_drag"),
+                    egui::Sense::drag(),
+                );
+                let knob_resp = ui.interact(
+                    knob_rect,
+                    ui.make_persistent_id("lg_split_knob_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+
+                if divider_resp.dragged() || knob_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let pos_opt = knob_resp
+                        .interact_pointer_pos()
+                        .or_else(|| divider_resp.interact_pointer_pos());
+                    if let Some(pos) = pos_opt {
+                        self.glass_split_frac = ((pos.x - preview_rect.left())
+                            / preview_rect.width().max(1.0))
+                        .clamp(0.05, 0.95);
+                    }
+                } else if knob_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                } else if divider_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+
+                let split_x = preview_rect.left()
+                    + preview_rect.width() * self.glass_split_frac.clamp(0.05, 0.95);
+                let knob_rect = egui::Rect::from_center_size(
+                    Pos2::new(split_x, preview_rect.top() + 18.0),
+                    Vec2::splat(36.0),
+                );
+                let p = ui.painter();
+                p.line_segment(
+                    [
+                        Pos2::new(split_x, preview_rect.top()),
+                        Pos2::new(split_x, preview_rect.bottom()),
+                    ],
+                    Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(split_x, preview_rect.top()),
+                        Pos2::new(split_x, preview_rect.bottom()),
+                    ],
+                    Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 224)),
+                );
+
+                let draw_compare_badge = |label: &str, right_aligned: bool| {
+                    let font = egui::FontId::proportional(10.5);
+                    let galley = p.layout_no_wrap(label.to_owned(), font, header_fg);
+                    let bw = galley.size().x + 16.0;
+                    let bh = 20.0;
+                    let bx = if right_aligned {
+                        (split_x - 24.0 - bw).max(preview_rect.left() + 4.0)
+                    } else {
+                        (split_x + 24.0).min(preview_rect.right() - bw - 4.0)
+                    };
+                    let brect = egui::Rect::from_min_size(
+                        Pos2::new(bx, preview_rect.top() + 8.0),
+                        Vec2::new(bw, bh),
+                    );
+                    paint_glass_panel_ex(
+                        ui.ctx(),
+                        p,
+                        brect,
+                        CornerRadius::same(10),
+                        &live_style,
+                        Color32::from_rgba_unmultiplied(10, 12, 16, 138),
+                        10.0,
+                        10.0,
+                        1.4,
+                        0.0,
+                        false,
+                    );
+                    p.galley(
+                        Pos2::new(
+                            brect.center().x - galley.size().x * 0.5,
+                            brect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        header_fg,
+                    );
+                };
+                draw_compare_badge("CSS BLUR", true);
+                draw_compare_badge("REAL GLASS", false);
+
+                paint_glass_lens(
+                    ui.ctx(),
+                    p,
+                    knob_rect,
+                    CornerRadius::same(18),
+                    &live_style,
+                    Color32::TRANSPARENT,
+                    20.0,
+                    22.0,
+                    0.75,
+                );
+                let kc = knob_rect.center();
+                let grip_col = Color32::from_rgba_unmultiplied(255, 255, 255, 210);
+                p.line_segment(
+                    [
+                        Pos2::new(kc.x - 4.0, kc.y - 4.0),
+                        Pos2::new(kc.x - 8.0, kc.y),
+                    ],
+                    Stroke::new(1.5_f32, grip_col),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(kc.x - 8.0, kc.y),
+                        Pos2::new(kc.x - 4.0, kc.y + 4.0),
+                    ],
+                    Stroke::new(1.5_f32, grip_col),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(kc.x + 4.0, kc.y - 4.0),
+                        Pos2::new(kc.x + 8.0, kc.y),
+                    ],
+                    Stroke::new(1.5_f32, grip_col),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(kc.x + 8.0, kc.y),
+                        Pos2::new(kc.x + 4.0, kc.y + 4.0),
+                    ],
+                    Stroke::new(1.5_f32, grip_col),
+                );
+            }
+
+            ui.add_space(12.0);
+        }
+
         // Card 1: Theme Preset & Accent Palette
         show_themed_card(
             ui,
@@ -632,7 +1254,7 @@ impl SettingsView {
 
                 let preset_hint = match state.config.theme.preset {
                     ThemePreset::LiquidGlass => Some(
-                        "Режим Liquid Glass: настоящее прозрачное стекло композитора без подложки обоев — рабочий стол и системное размытие видны сквозь матовые стеклянные карточки с оптической фаской и бликами. Своё фото-фон можно включить по желанию в разделе 2.",
+                        "Режим Liquid Glass: реальное оптическое преломление, дисперсия и фаска поверх процедурных фонов или прозрачного режима композитора ОС. Своё фото можно выбрать в разделе 2.",
                     ),
                     ThemePreset::Translucent => Some(
                         "Режим Полупрозрачная: чистая тонировка и прозрачность окна на уровне композитора без лишних эффектов.",
@@ -721,18 +1343,60 @@ impl SettingsView {
 
                 if state.config.theme.preset == ThemePreset::LiquidGlass {
                     let bg_hint = match state.config.theme.background_style {
+                        BackgroundStyle::Procedural
+                            if state.config.theme.liquid_glass.backdrop
+                                == mq_core::LiquidGlassBackdrop::Transparent =>
+                        {
+                            "Прозрачный режим композитора ОС без фонового шейдера — сквозь стекло виден рабочий стол."
+                        }
                         BackgroundStyle::Procedural => {
-                            "Прозрачное окно композитора без фонового изображения — сквозь карточки Liquid Glass виден реальный рабочий стол."
+                            "Процедурные фоны с реальным оптическим преломлением, дисперсией и 3D-толщиной стекла."
                         }
                         BackgroundStyle::Solid => {
-                            "Лёгкая полупрозрачная стеклянная вуаль поверх окна композитора без фото-обоев."
+                            "Прозрачный режим композитора ОС с лёгкой стеклянной вуалью поверх окна."
                         }
                         BackgroundStyle::CustomImage => {
-                            "Необязательный пользовательский фон с оптическим преломлением и размытием на фасках карточек."
+                            "Пользовательское фото с оптическим преломлением и размытием на фасках карточек."
                         }
                     };
                     ui.add_space(4.0);
                     ui.label(RichText::new(bg_hint).color(tokens.text_muted).small());
+
+                    if state.config.theme.background_style == BackgroundStyle::Procedural {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Подложка Liquid Glass:")
+                                .color(tokens.text_muted)
+                                .small(),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for backdrop in mq_core::LiquidGlassBackdrop::ALL {
+                                let is_sel = state.config.theme.liquid_glass.backdrop == backdrop;
+                                if choice_chip(ui, &tokens, is_sel, backdrop.label()) {
+                                    state.config.theme.liquid_glass.backdrop = backdrop;
+                                    style_dirty = true;
+                                    should_save = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(RichText::new("Анимация фона:").color(tokens.text));
+                            if smooth_toggle(
+                                ui,
+                                &mut state.config.theme.liquid_glass.animate_backdrop,
+                            )
+                            .changed()
+                            {
+                                style_dirty = true;
+                                should_save = true;
+                            }
+                        });
+                    }
                 }
 
                 if state.config.theme.background_style == BackgroundStyle::CustomImage {
@@ -780,40 +1444,156 @@ impl SettingsView {
 
         ui.add_space(12.0);
 
-        // Card 3: Live Preview
-        let live_tokens = Tokens::from_config(&state.config.theme);
-        let live_style = ThemeStyleParams::from_config(&state.config.theme);
-        let preview_r = live_style.card_corner_radius(state.config.theme.corner_radius);
-        let preview_card = solid_card_frame_with_config(&live_tokens, &state.config.theme)
-            .inner_margin(egui::Margin::same(14));
+        // Card 3: Live Preview (Liquid Glass showcase is pinned above Card 1)
+        if state.config.theme.preset == ThemePreset::LiquidGlass {
+            // Optics Card (Liquid Glass only)
+            let optics_r = live_style.card_corner_radius(state.config.theme.corner_radius);
+            let optics_card = solid_card_frame_with_config(&live_tokens, &state.config.theme)
+                .inner_margin(egui::Margin::same(16));
+            show_themed_card(
+                ui,
+                optics_card,
+                optics_r,
+                ui.make_persistent_id("settings_liquid_glass_optics_card"),
+                &live_style,
+                &live_tokens,
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Оптика Liquid Glass")
+                                .color(live_tokens.text)
+                                .strong()
+                                .size(14.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if secondary_glass_button(
+                                ui,
+                                Some(VectorIcon::Refresh),
+                                "Сбросить оптику",
+                            )
+                            .clicked()
+                            {
+                                state.config.theme.liquid_glass =
+                                    mq_core::LiquidGlassConfig::default();
+                                style_dirty = true;
+                                should_save = true;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Глобальные параметры преломления, фаски, дисперсии, матовости, блика и теней.",
+                        )
+                        .color(live_tokens.text_muted)
+                        .small(),
+                    );
+                    ui.add_space(10.0);
 
-        show_themed_card(
-            ui,
-            preview_card,
-            preview_r,
-            ui.make_persistent_id("settings_live_preview_glass"),
-            &live_style,
-            &live_tokens,
-            |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Живое превью")
-                        .color(live_tokens.text)
-                        .strong()
-                        .size(13.0),
-                );
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let pri_col = rgb_to_c32(state.config.theme.accent_primary);
-                    let sec_col = rgb_to_c32(state.config.theme.accent_secondary);
-                    let _ = accent_button(ui, Some(VectorIcon::Play), "Основная кнопка", pri_col);
-                    let _ = secondary_glass_button(ui, Some(VectorIcon::Folder), "Вторичная");
-                    tag_pill(ui, "Fabric", sec_col);
-                    let mut sample_toggle = true;
-                    let _ = smooth_toggle(ui, &mut sample_toggle);
-                });
-            },
-        );
+                    let opt_slider_w = (ui.available_width() - 250.0).clamp(160.0, 280.0);
+                    egui::Grid::new("liquid_glass_optics_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(20.0, 10.0))
+                        .show(ui, |ui| {
+                            let mut optics_row = |label: &str,
+                                                  id_key: &str,
+                                                  val: &mut f32,
+                                                  range: std::ops::RangeInclusive<f32>| {
+                                ui.label(RichText::new(label).color(live_tokens.text));
+                                let r = liquid_glass_slider(
+                                    ui,
+                                    id_key,
+                                    val,
+                                    range,
+                                    2,
+                                    "",
+                                    &live_tokens,
+                                    &live_style,
+                                    opt_slider_w,
+                                );
+                                if r.changed() {
+                                    style_dirty = true;
+                                }
+                                if r.drag_stopped() || r.clicked() {
+                                    should_save = true;
+                                }
+                                ui.end_row();
+                            };
+
+                            optics_row(
+                                "Преломление:",
+                                "lg_opt_refract",
+                                &mut state.config.theme.liquid_glass.refract,
+                                0.0..=3.0,
+                            );
+                            optics_row(
+                                "Фаска:",
+                                "lg_opt_bezel",
+                                &mut state.config.theme.liquid_glass.bezel,
+                                0.3..=2.5,
+                            );
+                            optics_row(
+                                "Дисперсия:",
+                                "lg_opt_dispersion",
+                                &mut state.config.theme.liquid_glass.dispersion,
+                                0.0..=0.50,
+                            );
+                            optics_row(
+                                "Матовость:",
+                                "lg_opt_frost",
+                                &mut state.config.theme.liquid_glass.frost,
+                                0.0..=3.5,
+                            );
+                            optics_row(
+                                "Блик:",
+                                "lg_opt_specular",
+                                &mut state.config.theme.liquid_glass.specular,
+                                0.0..=2.0,
+                            );
+                            optics_row(
+                                "Тень:",
+                                "lg_opt_shadow",
+                                &mut state.config.theme.liquid_glass.shadow,
+                                0.0..=0.80,
+                            );
+                        });
+                },
+            );
+        } else {
+            let preview_r = live_style.card_corner_radius(state.config.theme.corner_radius);
+            let preview_card = solid_card_frame_with_config(&live_tokens, &state.config.theme)
+                .inner_margin(egui::Margin::same(14));
+
+            show_themed_card(
+                ui,
+                preview_card,
+                preview_r,
+                ui.make_persistent_id("settings_live_preview_glass"),
+                &live_style,
+                &live_tokens,
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Живое превью")
+                            .color(live_tokens.text)
+                            .strong()
+                            .size(13.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let pri_col = rgb_to_c32(state.config.theme.accent_primary);
+                        let sec_col = rgb_to_c32(state.config.theme.accent_secondary);
+                        let _ =
+                            accent_button(ui, Some(VectorIcon::Play), "Основная кнопка", pri_col);
+                        let _ = secondary_glass_button(ui, Some(VectorIcon::Folder), "Вторичная");
+                        tag_pill(ui, "Fabric", sec_col);
+                        let mut sample_toggle = true;
+                        let _ = smooth_toggle(ui, &mut sample_toggle);
+                    });
+                },
+            );
+        }
 
         ui.add_space(12.0);
 
@@ -862,7 +1642,7 @@ impl SettingsView {
                         );
                         slider_row(
                             "Прозрачность карточек:",
-                            egui::Slider::new(&mut state.config.theme.card_opacity, 0.30..=1.00)
+                            egui::Slider::new(&mut state.config.theme.card_opacity, 0.10..=1.00)
                                 .step_by(0.01),
                         );
                         slider_row(
@@ -872,7 +1652,7 @@ impl SettingsView {
                         );
                         slider_row(
                             "Скругление углов:",
-                            egui::Slider::new(&mut state.config.theme.corner_radius, 0.0..=16.0)
+                            egui::Slider::new(&mut state.config.theme.corner_radius, 0.0..=32.0)
                                 .step_by(1.0)
                                 .suffix(" px"),
                         );

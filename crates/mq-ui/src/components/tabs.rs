@@ -26,6 +26,7 @@ pub fn underline_tabs<T: Copy + PartialEq>(
     tabs: &[(T, &str, Option<VectorIcon>)],
 ) -> Response {
     let mut tab_changed = false;
+    let style = crate::theme_styles::ThemeStyleParams::active(ui.ctx());
     let bar_id = ui.id().with("mq_underline_tabs_indicator");
     let indicator_bg_slot = ui.painter().add(egui::Shape::Noop);
     let mut selected_rect: Option<egui::Rect> = None;
@@ -85,17 +86,36 @@ pub fn underline_tabs<T: Copy + PartialEq>(
                 let painter = ui.painter();
 
                 if anim.hover_t > 0.02 && !is_selected {
-                    painter.rect_filled(
-                        visual_rect.shrink2(Vec2::new(2.0, 4.0)),
-                        RADIUS_BUTTON,
-                        tokens.bg_surface_hover.gamma_multiply(0.45 * anim.hover_t),
-                    );
+                    let hover_rect = visual_rect.shrink2(Vec2::new(2.0, 4.0));
+                    if style.refraction_border {
+                        let hover_r =
+                            style.control_corner_radius(hover_rect.height(), RADIUS_BUTTON);
+                        painter.rect_filled(
+                            hover_rect,
+                            hover_r,
+                            egui::Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (20.0 * anim.hover_t).round() as u8,
+                            ),
+                        );
+                    } else {
+                        painter.rect_filled(
+                            hover_rect,
+                            RADIUS_BUTTON,
+                            tokens.bg_surface_hover.gamma_multiply(0.45 * anim.hover_t),
+                        );
+                    }
                 }
+
+                let y_nudge = if style.refraction_border { 0.0 } else { -1.0 };
+                let text_y_nudge = if style.refraction_border { 0.0 } else { -2.0 };
 
                 let mut text_x = visual_rect.center().x;
                 if let Some(icon) = opt_icon {
                     let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(visual_rect.left() + 14.0, visual_rect.center().y - 1.0),
+                        egui::pos2(visual_rect.left() + 14.0, visual_rect.center().y + y_nudge),
                         Vec2::splat(14.0),
                     );
                     paint_vector_icon(painter, icon_rect, icon, text_color);
@@ -109,7 +129,7 @@ pub fn underline_tabs<T: Copy + PartialEq>(
                 };
 
                 painter.text(
-                    egui::pos2(text_x, visual_rect.center().y - 2.0),
+                    egui::pos2(text_x, visual_rect.center().y + text_y_nudge),
                     text_align,
                     label,
                     egui::FontId::proportional(13.5),
@@ -138,24 +158,55 @@ pub fn underline_tabs<T: Copy + PartialEq>(
     }
 
     if let Some(target_rect) = selected_rect {
-        let anim_rect = crate::animation::animate_spring_rect(
-            ui.ctx(),
-            bar_id,
-            target_rect,
-            crate::animation::SpringConfig::rect(),
-        );
-        let pill_shape = egui::Shape::rect_filled(
-            anim_rect.shrink2(Vec2::new(2.0, 4.0)),
-            RADIUS_BUTTON,
-            tokens.bg_surface_hover.gamma_multiply(0.32),
-        );
-        ui.painter().set(indicator_bg_slot, pill_shape);
-        let line_rect = egui::Rect::from_min_max(
-            egui::pos2(anim_rect.left() + 4.0, anim_rect.bottom() - 2.5),
-            egui::pos2(anim_rect.right() - 4.0, anim_rect.bottom()),
-        );
-        ui.painter()
-            .rect_filled(line_rect, egui::CornerRadius::same(1), tokens.accent);
+        if style.refraction_border {
+            let (anim_rect, speed) = crate::animation::animate_spring_rect_with_velocity(
+                ui.ctx(),
+                bar_id,
+                target_rect.shrink2(Vec2::new(1.0, 2.0)),
+                crate::animation::SpringConfig::liquid_glass_rect(),
+            );
+            let move_t = (speed / 450.0).clamp(0.0, 1.0);
+            let lens_rect =
+                anim_rect.expand2(Vec2::new(anim_rect.width() * 0.04 * move_t, 2.0 * move_t));
+            let lens_r = style.control_corner_radius(lens_rect.height(), RADIUS_BUTTON);
+            let mag = 1.12 + 0.13 * move_t;
+            let tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+            let mut shapes = Vec::new();
+            crate::theme_styles::collect_glass_lens_shapes(
+                ui.ctx(),
+                lens_rect,
+                lens_r,
+                &style,
+                tint,
+                12.0,
+                14.0,
+                mag,
+                &mut shapes,
+            );
+            if !shapes.is_empty() {
+                ui.painter()
+                    .set(indicator_bg_slot, egui::Shape::Vec(shapes));
+            }
+        } else {
+            let anim_rect = crate::animation::animate_spring_rect(
+                ui.ctx(),
+                bar_id,
+                target_rect,
+                crate::animation::SpringConfig::rect(),
+            );
+            let pill_shape = egui::Shape::rect_filled(
+                anim_rect.shrink2(Vec2::new(2.0, 4.0)),
+                RADIUS_BUTTON,
+                tokens.bg_surface_hover.gamma_multiply(0.32),
+            );
+            ui.painter().set(indicator_bg_slot, pill_shape);
+            let line_rect = egui::Rect::from_min_max(
+                egui::pos2(anim_rect.left() + 4.0, anim_rect.bottom() - 2.5),
+                egui::pos2(anim_rect.right() - 4.0, anim_rect.bottom()),
+            );
+            ui.painter()
+                .rect_filled(line_rect, egui::CornerRadius::same(1), tokens.accent);
+        }
     }
 
     main_resp

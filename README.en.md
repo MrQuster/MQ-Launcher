@@ -7,15 +7,16 @@
 
 <br/><br/>
 
-<a href="https://github.com/MrQuster/MQ-Launcher/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-download-en-dark.svg"><img src="docs/assets/m3/btn-download-en-light.svg" width="26.2%" alt="Download v2.8.4"></picture></a>&nbsp;&nbsp;<a href="#installation"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-install-en-dark.svg"><img src="docs/assets/m3/btn-install-en-light.svg" width="21.0%" alt="Installation"></picture></a>&nbsp;&nbsp;<a href="#screenshots"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-screens-en-dark.svg"><img src="docs/assets/m3/btn-screens-en-light.svg" width="21.9%" alt="Screenshots"></picture></a>&nbsp;&nbsp;<a href="CHANGELOG.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-changelog-en-dark.svg"><img src="docs/assets/m3/btn-changelog-en-light.svg" width="21.9%" alt="Changelog"></picture></a>
+<a href="https://github.com/MrQuster/MQ-Launcher/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-download-en-dark.svg"><img src="docs/assets/m3/btn-download-en-light.svg" width="26.2%" alt="Download v2.9.0"></picture></a>&nbsp;&nbsp;<a href="#installation"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-install-en-dark.svg"><img src="docs/assets/m3/btn-install-en-light.svg" width="21.0%" alt="Installation"></picture></a>&nbsp;&nbsp;<a href="#screenshots"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-screens-en-dark.svg"><img src="docs/assets/m3/btn-screens-en-light.svg" width="21.9%" alt="Screenshots"></picture></a>&nbsp;&nbsp;<a href="CHANGELOG.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/m3/btn-changelog-en-dark.svg"><img src="docs/assets/m3/btn-changelog-en-light.svg" width="21.9%" alt="Changelog"></picture></a>
 
 <br/><br/>
 
-[![Release](https://img.shields.io/github/v/release/MrQuster/MQ-Launcher?style=for-the-badge&color=425E91&labelColor=1E2025&label=Release)](https://github.com/MrQuster/MQ-Launcher/releases)
-[![Downloads](https://img.shields.io/github/downloads/MrQuster/MQ-Launcher/total?style=for-the-badge&color=2B614F&labelColor=1E2025&label=Downloads)](https://github.com/MrQuster/MQ-Launcher/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/MrQuster/MQ-Launcher/ci.yml?style=for-the-badge&color=3E4759&labelColor=1E2025&label=CI)](https://github.com/MrQuster/MQ-Launcher/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-3E4759?style=for-the-badge&labelColor=1E2025)](#installation)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-3E4759?style=for-the-badge&labelColor=1E2025)](#building-from-source)
+[![Release](https://img.shields.io/github/v/release/MrQuster/MQ-Launcher?style=for-the-badge&color=FF682E&labelColor=14171D&label=Release)](https://github.com/MrQuster/MQ-Launcher/releases)
+[![Liquid Glass](https://img.shields.io/badge/Liquid%20Glass-wgpu%20%2B%20WGSL-FF7A45?style=for-the-badge&labelColor=14171D)](#features)
+[![Downloads](https://img.shields.io/github/downloads/MrQuster/MQ-Launcher/total?style=for-the-badge&color=2B614F&labelColor=14171D&label=Downloads)](https://github.com/MrQuster/MQ-Launcher/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/MrQuster/MQ-Launcher/ci.yml?style=for-the-badge&color=3E4759&labelColor=14171D&label=CI)](https://github.com/MrQuster/MQ-Launcher/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-3E4759?style=for-the-badge&labelColor=14171D)](#installation)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-3E4759?style=for-the-badge&labelColor=14171D)](#building-from-source)
 
 [Русский](README.md) · **English**
 
@@ -37,7 +38,8 @@
 
 </div>
 
-- **Full Instance Isolation** — dedicated `mods/`, `resourcepacks/`, `shaderpacks/`, `config/`, and `saves/` folders per profile. Supports Minecraft `1.7.10` through `26.1` (`Releases`, `Snapshots`, `Beta`, `Alpha`), `Vanilla`, `Fabric`, `Quilt`, `Forge`, and `NeoForge` loaders, world backup/restore, and crash diagnostics.
+- **Optical Liquid Glass (wgpu + WGSL)** — real Snell's law rim refraction, RGB chromatic dispersion, soft specular bevels, draggable magnifying glass lenses, and 3D ray-traced `Thick Glass`. Ships with 11 backdrops (10 procedural + OS transparent mode + custom image), full optics controls, interactive live preview with `Split Compare` (`CSS Blur` vs `Real Glass`), and automatic OpenGL fallback.
+- **Full Instance Isolation** — dedicated `mods/`, `resourcepacks/`, `shaderpacks/`, `config/`, and `saves/` folders per profile. Supports Minecraft `1.7.10` through `26.3` (`Releases`, `Snapshots`, `Beta`, `Alpha`), `Vanilla`, `Fabric`, `Quilt`, `Forge`, and `NeoForge` loaders, world backup/restore, and crash diagnostics.
 - **Modrinth & CurseForge Catalog** — browse mods, resource packs, shaders, and modpacks, queue batches with automatic shared-dependency deduplication, import `.mrpack`/`.zip` files, and update or toggle installed content right inside each instance.
 - **Zero-Friction Accounts** — Microsoft (OAuth2 Device Code Flow) and Ely.by (OAuth2 + PKCE S256 with `authlib-injector`) work out of the box with no manual client setup, alongside offline profiles with skin previews.
 
@@ -45,28 +47,46 @@
 
 ## Screenshots
 
+### Optical Liquid Glass
+
+<div align="center">
+
+| Instances (Silk Glass) | Optics Studio & Live Preview |
+| :---: | :---: |
+| ![Liquid Glass instances](docs/assets/screenshots/08-instances-liquid-glass.png) | ![Liquid Glass settings and live preview](docs/assets/screenshots/09-settings-liquid-glass.png) |
+
+| Split Compare: CSS Blur vs Real Glass | Ember Backdrop |
+| :---: | :---: |
+| ![CSS Blur vs Real Glass comparison](docs/assets/screenshots/10-liquid-glass-split.png) | ![Liquid Glass Ember backdrop](docs/assets/screenshots/11-instances-glass-ember.png) |
+
+</div>
+
+### Core Launcher Screens
+
 <div align="center">
 
 | Instances | Instance Mods |
 | :---: | :---: |
 | ![Instances screen](docs/assets/screenshots/01-instances.png) | ![Instance mods management](docs/assets/screenshots/02-detail-mods.png) |
 
-| Catalog & Batch Queue | Theme Studio (Dark) |
+| Catalog & Batch Queue | Accounts |
 | :---: | :---: |
-| ![Modrinth and CurseForge catalog](docs/assets/screenshots/04-catalog.png) | ![Customization studio](docs/assets/screenshots/06-settings-matte.png) |
-
-| Accounts | Light Theme |
-| :---: | :---: |
-| ![Accounts manager](docs/assets/screenshots/05-accounts.png) | ![Light Clean theme](docs/assets/screenshots/07-settings-light.png) |
+| ![Modrinth and CurseForge catalog](docs/assets/screenshots/04-catalog.png) | ![Accounts manager](docs/assets/screenshots/05-accounts.png) |
 
 </div>
 
 <details>
-<summary>More screenshots: Shader management</summary>
+<summary>More screenshots: shaders, Matte Dark, and Light Clean</summary>
 
 <div align="center">
 
-![Shader management inside an instance](docs/assets/screenshots/03-shaders.png)
+| Shader Management | Matte Dark Theme |
+| :---: | :---: |
+| ![Shader management inside an instance](docs/assets/screenshots/03-shaders.png) | ![Customization studio Matte Dark](docs/assets/screenshots/06-settings-matte.png) |
+
+| Light Clean Theme |
+| :---: |
+| ![Light Clean theme](docs/assets/screenshots/07-settings-light.png) |
 
 </div>
 
@@ -87,7 +107,7 @@ irm https://github.com/MrQuster/MQ-Launcher/releases/latest/download/install.ps1
 ```
 
 Or download directly from Releases:
-- **Installer:** `MQ-Setup-2.8.4-x64.exe`
+- **Installer:** `MQ-Setup-2.9.0-x64.exe`
 - **Portable:** `mq-windows-x86_64-portable.zip` (`packaging/winget` and `packaging/scoop` manifests are also included)
 
 > [!TIP]

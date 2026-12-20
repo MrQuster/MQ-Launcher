@@ -186,6 +186,26 @@ impl SpringConfig {
         }
     }
 
+    /// Underdamped spring with gentle overshoot tailored to Liquid Glass controls.
+    #[inline]
+    pub const fn liquid_glass() -> Self {
+        Self {
+            stiffness: 320.0,
+            damping: 20.0,
+            epsilon: 0.0015,
+        }
+    }
+
+    /// Pixel-space underdamped spring for sliding Liquid Glass lens indicators.
+    #[inline]
+    pub const fn liquid_glass_rect() -> Self {
+        Self {
+            stiffness: 300.0,
+            damping: 21.0,
+            epsilon: 0.25,
+        }
+    }
+
     #[inline]
     pub const fn with_stiffness(mut self, stiffness: f32) -> Self {
         self.stiffness = stiffness;
@@ -392,8 +412,20 @@ struct SpringRectState {
 /// Smoothly animates a [`Rect`] (position and size) toward `target` using spring physics.
 /// Useful for sliding navigation pills, underline indicators, and segmented switches.
 pub fn animate_spring_rect(ctx: &Context, id: Id, target: Rect, cfg: SpringConfig) -> Rect {
+    animate_spring_rect_with_velocity(ctx, id, target, cfg).0
+}
+
+/// Smoothly animates a [`Rect`] toward `target` using spring physics and returns
+/// `(rect, speed_px_per_sec)` computed from the max corner speed.
+/// Returns `0.0` speed when animations are disabled, on the first frame, or on a teleport reset.
+pub fn animate_spring_rect_with_velocity(
+    ctx: &Context,
+    id: Id,
+    target: Rect,
+    cfg: SpringConfig,
+) -> (Rect, f32) {
     if !target.is_positive() {
-        return target;
+        return (target, 0.0);
     }
     let pass_nr = ctx.cumulative_pass_nr();
     if animations_disabled(ctx) {
@@ -413,12 +445,12 @@ pub fn animate_spring_rect(ctx: &Context, id: Id, target: Rect, cfg: SpringConfi
                 },
             );
         });
-        return target;
+        return (target, 0.0);
     }
 
     let dt = frame_dt(ctx);
     let mut still_moving = false;
-    let out = ctx.data_mut(|d| {
+    let (out, speed) = ctx.data_mut(|d| {
         if let Some(mut st) = d.get_temp::<SpringRectState>(id) {
             // If window resized or layout teleported far away (> 900px), treat as resize jump if needed,
             // otherwise glide smoothly between items.
@@ -438,7 +470,7 @@ pub fn animate_spring_rect(ctx: &Context, id: Id, target: Rect, cfg: SpringConfi
                     last_pass: pass_nr,
                 };
                 d.insert_temp(id, st);
-                return target;
+                return (target, 0.0);
             }
 
             if st.last_pass != pass_nr {
@@ -454,11 +486,22 @@ pub fn animate_spring_rect(ctx: &Context, id: Id, target: Rect, cfg: SpringConfi
                 still_moving = (st.min_x - target.min.x).abs() > eps
                     || (st.min_y - target.min.y).abs() > eps
                     || (st.max_x - target.max.x).abs() > eps
-                    || (st.max_y - target.max.y).abs() > eps;
+                    || (st.max_y - target.max.y).abs() > eps
+                    || st.v_min_x.abs() > eps * 5.0
+                    || st.v_min_y.abs() > eps * 5.0
+                    || st.v_max_x.abs() > eps * 5.0
+                    || st.v_max_y.abs() > eps * 5.0;
             }
-            Rect::from_min_max(
-                Pos2::new(st.min_x, st.min_y),
-                Pos2::new(st.max_x.max(st.min_x + 1.0), st.max_y.max(st.min_y + 1.0)),
+            let speed = st
+                .v_min_x
+                .hypot(st.v_min_y)
+                .max(st.v_max_x.hypot(st.v_max_y));
+            (
+                Rect::from_min_max(
+                    Pos2::new(st.min_x, st.min_y),
+                    Pos2::new(st.max_x.max(st.min_x + 1.0), st.max_y.max(st.min_y + 1.0)),
+                ),
+                if speed.is_finite() { speed } else { 0.0 },
             )
         } else {
             d.insert_temp(
@@ -475,14 +518,14 @@ pub fn animate_spring_rect(ctx: &Context, id: Id, target: Rect, cfg: SpringConfi
                     last_pass: pass_nr,
                 },
             );
-            target
+            (target, 0.0)
         }
     });
 
     if still_moving {
         mark_animation_active(ctx);
     }
-    out
+    (out, speed)
 }
 
 #[derive(Clone, Copy)]
@@ -1436,6 +1479,77 @@ mod tests {
             assert!((e - 0.5).abs() < 1e-5);
             assert!((e_zero - 0.9).abs() < 1e-5);
             assert!(!is_any_animation_active(ctx));
+        });
+    }
+
+    #[test]
+    fn liquid_glass_springs_and_rect_velocity() {
+        let lg = SpringConfig::liquid_glass();
+        assert!((lg.stiffness - 320.0).abs() < 1e-5);
+        assert!((lg.damping - 20.0).abs() < 1e-5);
+        assert!((lg.epsilon - 0.0015).abs() < 1e-6);
+
+        let lgr = SpringConfig::liquid_glass_rect();
+        assert!((lgr.stiffness - 300.0).abs() < 1e-5);
+        assert!((lgr.damping - 21.0).abs() < 1e-5);
+        assert!((lgr.epsilon - 0.25).abs() < 1e-5);
+
+        let ctx = Context::default();
+        let id = Id::new("test_lg_rect_velocity");
+        let r1 = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(80.0, 32.0));
+        let r2 = Rect::from_min_size(Pos2::new(160.0, 20.0), Vec2::new(100.0, 32.0));
+        let r_far = Rect::from_min_size(Pos2::new(2000.0, 20.0), Vec2::new(100.0, 32.0));
+
+        // First frame initializes at rest with zero speed.
+        let _ = ctx.run(make_input(0.0), |ctx| {
+            begin_animation_frame(ctx);
+            let (rect, speed) = animate_spring_rect_with_velocity(ctx, id, r1, lgr);
+            assert_eq!(rect, r1);
+            assert_eq!(speed, 0.0);
+        });
+
+        // Moving target yields positive speed.
+        let mut t = 1.0 / 60.0;
+        let _ = ctx.run(make_input(t), |ctx| {
+            begin_animation_frame(ctx);
+            let (rect, speed) = animate_spring_rect_with_velocity(ctx, id, r2, lgr);
+            assert!(rect.left() > r1.left());
+            assert!(speed > 0.0);
+            assert!(is_any_animation_active(ctx));
+        });
+
+        // Settles back to target with zero speed.
+        let mut final_speed = 1.0;
+        let mut final_rect = r1;
+        for _ in 0..180 {
+            t += 1.0 / 60.0;
+            let _ = ctx.run(make_input(t), |ctx| {
+                begin_animation_frame(ctx);
+                let (rect, speed) = animate_spring_rect_with_velocity(ctx, id, r2, lgr);
+                final_rect = rect;
+                final_speed = speed;
+            });
+        }
+        assert!((final_rect.left() - r2.left()).abs() < 0.5);
+        assert_eq!(final_speed, 0.0);
+
+        // Teleport reset (> 1400px) returns target immediately with zero speed.
+        t += 1.0 / 60.0;
+        let _ = ctx.run(make_input(t), |ctx| {
+            begin_animation_frame(ctx);
+            let (rect, speed) = animate_spring_rect_with_velocity(ctx, id, r_far, lgr);
+            assert_eq!(rect, r_far);
+            assert_eq!(speed, 0.0);
+        });
+
+        // Disabled animations return target immediately with zero speed.
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        t += 1.0 / 60.0;
+        let _ = ctx.run(make_input(t), |ctx| {
+            begin_animation_frame(ctx);
+            let (rect, speed) = animate_spring_rect_with_velocity(ctx, id, r1, lgr);
+            assert_eq!(rect, r1);
+            assert_eq!(speed, 0.0);
         });
     }
 }

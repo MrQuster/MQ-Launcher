@@ -133,6 +133,7 @@ impl ToastManager {
         }
 
         let disabled = animations_disabled(ctx);
+        let style = crate::theme_styles::ThemeStyleParams::active(ctx);
         let screen_rect = ctx.screen_rect();
         let mut y_offset = screen_rect.bottom() - 48.0;
         let mut animating_now = false;
@@ -203,24 +204,57 @@ impl ToastManager {
             .gamma_multiply(alpha);
             let fill_col = tokens.bg_surface.gamma_multiply(alpha * 0.96);
 
-            painter.rect_filled(
-                rect.translate(Vec2::new(0.0, 2.0)),
-                RADIUS_CARD,
-                egui::Color32::from_black_alpha((34.0 * alpha).round() as u8),
-            );
-            painter.rect(
-                rect,
-                RADIUS_CARD,
-                fill_col,
-                Stroke::new(1.0_f32, border_col),
-                egui::StrokeKind::Inside,
-            );
+            if style.refraction_border {
+                crate::animation::push_visual_transform(
+                    ctx,
+                    egui::emath::TSTransform::IDENTITY,
+                    alpha,
+                );
+                crate::theme_styles::paint_glass_panel_ex(
+                    ctx,
+                    &painter,
+                    rect,
+                    CornerRadius::same(18),
+                    &style,
+                    egui::Color32::from_rgba_unmultiplied(
+                        12,
+                        14,
+                        24,
+                        (122.0 * alpha).round() as u8,
+                    ),
+                    24.0,
+                    20.0,
+                    1.8,
+                    0.0,
+                    true,
+                );
+                crate::animation::pop_visual_transform(ctx);
 
-            let stripe = Rect::from_min_size(
-                Pos2::new(rect.left() + 3.0, rect.top() + 7.0),
-                Vec2::new(3.0, (rect.height() - 14.0).max(8.0)),
-            );
-            painter.rect_filled(stripe, CornerRadius::same(2), accent_col);
+                let stripe = Rect::from_min_size(
+                    Pos2::new(rect.left() + 8.0, rect.top() + 10.0),
+                    Vec2::new(3.0, (rect.height() - 20.0).max(8.0)),
+                );
+                painter.rect_filled(stripe, CornerRadius::same(2), accent_col);
+            } else {
+                painter.rect_filled(
+                    rect.translate(Vec2::new(0.0, 2.0)),
+                    RADIUS_CARD,
+                    egui::Color32::from_black_alpha((34.0 * alpha).round() as u8),
+                );
+                painter.rect(
+                    rect,
+                    RADIUS_CARD,
+                    fill_col,
+                    Stroke::new(1.0_f32, border_col),
+                    egui::StrokeKind::Inside,
+                );
+
+                let stripe = Rect::from_min_size(
+                    Pos2::new(rect.left() + 3.0, rect.top() + 7.0),
+                    Vec2::new(3.0, (rect.height() - 14.0).max(8.0)),
+                );
+                painter.rect_filled(stripe, CornerRadius::same(2), accent_col);
+            }
 
             let icon_rect = Rect::from_center_size(
                 Pos2::new(rect.left() + 22.0, rect.center().y),

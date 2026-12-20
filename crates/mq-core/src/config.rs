@@ -233,6 +233,107 @@ impl BackgroundStyle {
     }
 }
 
+/// Procedural or translucent backdrop styles available for the Liquid Glass theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquidGlassBackdrop {
+    #[default]
+    Silk,
+    Gold,
+    Bokeh,
+    Ember,
+    Blue,
+    Pool,
+    City,
+    Map,
+    Sunset,
+    Grid,
+    Transparent,
+}
+
+impl LiquidGlassBackdrop {
+    pub const ALL: [Self; 11] = [
+        Self::Silk,
+        Self::Gold,
+        Self::Bokeh,
+        Self::Ember,
+        Self::Blue,
+        Self::Pool,
+        Self::City,
+        Self::Map,
+        Self::Sunset,
+        Self::Grid,
+        Self::Transparent,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Silk => "Шёлк",
+            Self::Gold => "Золотой шёлк",
+            Self::Bokeh => "Боке",
+            Self::Ember => "Угли",
+            Self::Blue => "Лазурь",
+            Self::Pool => "Бассейн",
+            Self::City => "Ночной город",
+            Self::Map => "Карта",
+            Self::Sunset => "Закат",
+            Self::Grid => "Сетка",
+            Self::Transparent => "Прозрачный (ОС)",
+        }
+    }
+
+    pub const fn shader_kind(self) -> u32 {
+        match self {
+            Self::Silk => 0,
+            Self::Gold => 1,
+            Self::Bokeh => 2,
+            Self::Ember => 3,
+            Self::Blue => 4,
+            Self::Pool => 5,
+            Self::City => 6,
+            Self::Map => 7,
+            Self::Sunset => 8,
+            Self::Grid => 9,
+            Self::Transparent => 10,
+        }
+    }
+
+    pub const fn is_bright(self) -> bool {
+        matches!(self, Self::Map | Self::Grid | Self::Pool | Self::Gold)
+    }
+}
+
+/// Optical parameters controlling the Liquid Glass shader pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiquidGlassConfig {
+    pub backdrop: LiquidGlassBackdrop,
+    pub refract: f32,
+    pub bezel: f32,
+    pub dispersion: f32,
+    pub frost: f32,
+    pub specular: f32,
+    pub shadow: f32,
+    pub tint: f32,
+    pub animate_backdrop: bool,
+}
+
+impl Default for LiquidGlassConfig {
+    fn default() -> Self {
+        Self {
+            backdrop: LiquidGlassBackdrop::Silk,
+            refract: 1.8,
+            bezel: 1.5,
+            dispersion: 0.14,
+            frost: 0.0,
+            specular: 1.0,
+            shadow: 0.30,
+            tint: 1.0,
+            animate_backdrop: true,
+        }
+    }
+}
+
 /// Complete theme and UI styling configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -258,6 +359,7 @@ pub struct ThemeConfig {
     pub backdrop_path: Option<String>,
     pub backdrop_dim: f32,
     pub launch_action: LaunchAction,
+    pub liquid_glass: LiquidGlassConfig,
 }
 
 impl Default for ThemeConfig {
@@ -289,6 +391,7 @@ impl ThemeConfig {
             backdrop_path: None,
             backdrop_dim: 0.0,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
@@ -314,6 +417,7 @@ impl ThemeConfig {
             backdrop_path: None,
             backdrop_dim: 0.0,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
@@ -339,6 +443,7 @@ impl ThemeConfig {
             backdrop_path: None,
             backdrop_dim: 0.0,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
@@ -364,6 +469,7 @@ impl ThemeConfig {
             backdrop_path: None,
             backdrop_dim: 0.0,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
@@ -389,31 +495,33 @@ impl ThemeConfig {
             backdrop_path: None,
             backdrop_dim: 0.0,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
     pub fn preset_liquid_glass() -> Self {
         Self {
             preset: ThemePreset::LiquidGlass,
-            window_opacity: 0.92,
-            card_opacity: 0.32,
+            window_opacity: 0.96,
+            card_opacity: 0.24,
             border_glow: 0.45,
-            bg_window: [0x10, 0x10, 0x14],
-            bg_card: [0x1A, 0x1A, 0x24],
-            accent_primary: [0xA6, 0xC6, 0xE8],
-            accent_secondary: [0x82, 0xA8, 0xCE],
-            text_primary: [0xF2, 0xF5, 0xFA],
-            text_muted: [0xB2, 0xBC, 0xCB],
-            status_success: [0x52, 0xC4, 0x8E],
-            status_error: [0xEB, 0x5A, 0x65],
-            corner_radius: 10.0,
+            bg_window: [0x0A, 0x0B, 0x0A],
+            bg_card: [0x0E, 0x10, 0x12],
+            accent_primary: [0xFF, 0x68, 0x2E],
+            accent_secondary: [0xD9, 0x52, 0x1E],
+            text_primary: [0xF4, 0xF4, 0xF1],
+            text_muted: [0xB8, 0xB8, 0xB4],
+            status_success: [0x4D, 0xD0, 0x8A],
+            status_error: [0xFF, 0x5A, 0x5F],
+            corner_radius: 24.0,
             density: UiDensity::Comfortable,
             ui_scale: 1.0,
             font_size: 14.0,
             background_style: BackgroundStyle::Procedural,
             backdrop_path: None,
-            backdrop_dim: 0.18,
+            backdrop_dim: 0.14,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
@@ -439,6 +547,7 @@ impl ThemeConfig {
             backdrop_path: None,
             backdrop_dim: 0.0,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
@@ -464,6 +573,7 @@ impl ThemeConfig {
             backdrop_path: None,
             backdrop_dim: 0.0,
             launch_action: LaunchAction::KeepOpen,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
@@ -489,6 +599,9 @@ impl ThemeConfig {
         } else {
             self.backdrop_dim
         };
+        if preset != ThemePreset::LiquidGlass {
+            new_cfg.liquid_glass = self.liquid_glass;
+        }
         new_cfg.launch_action = self.launch_action;
         *self = new_cfg;
     }
@@ -1027,11 +1140,21 @@ mod tests {
 
         let glass = ThemeConfig::preset_liquid_glass();
         assert_eq!(glass.preset, ThemePreset::LiquidGlass);
-        assert!((glass.window_opacity - 0.92).abs() < 1e-6);
-        assert!((glass.card_opacity - 0.32).abs() < 1e-6);
+        assert!((glass.window_opacity - 0.96).abs() < 1e-6);
+        assert!((glass.card_opacity - 0.24).abs() < 1e-6);
         assert!((glass.border_glow - 0.45).abs() < 1e-6);
-        assert_eq!(glass.corner_radius, 10.0);
-        assert_eq!(glass.bg_window, [0x10, 0x10, 0x14]);
+        assert_eq!(glass.corner_radius, 24.0);
+        assert_eq!(glass.bg_window, [0x0A, 0x0B, 0x0A]);
+        assert_eq!(glass.bg_card, [0x0E, 0x10, 0x12]);
+        assert_eq!(glass.accent_primary, [0xFF, 0x68, 0x2E]);
+        assert_eq!(glass.accent_secondary, [0xD9, 0x52, 0x1E]);
+        assert_eq!(glass.text_primary, [0xF4, 0xF4, 0xF1]);
+        assert_eq!(glass.text_muted, [0xB8, 0xB8, 0xB4]);
+        assert_eq!(glass.status_success, [0x4D, 0xD0, 0x8A]);
+        assert_eq!(glass.status_error, [0xFF, 0x5A, 0x5F]);
+        assert_eq!(glass.background_style, BackgroundStyle::Procedural);
+        assert!((glass.backdrop_dim - 0.14).abs() < 1e-6);
+        assert_eq!(glass.liquid_glass, LiquidGlassConfig::default());
 
         let trans = ThemeConfig::preset_translucent();
         assert_eq!(trans.preset, ThemePreset::Translucent);
@@ -1071,6 +1194,77 @@ mod tests {
         let legacy_toml = "preset = \"matte_dark\"\n";
         let legacy: ThemeConfig = toml::from_str(legacy_toml).expect("parse legacy theme");
         assert_eq!(legacy.background_style, BackgroundStyle::Procedural);
+    }
+
+    #[test]
+    fn liquid_glass_legacy_toml_and_roundtrip() {
+        let legacy_toml = "preset = \"liquid_glass\"\n";
+        let legacy: ThemeConfig =
+            toml::from_str(legacy_toml).expect("parse legacy liquid_glass theme");
+        assert_eq!(legacy.preset, ThemePreset::LiquidGlass);
+        assert_eq!(legacy.liquid_glass, LiquidGlassConfig::default());
+
+        let defaults = LiquidGlassConfig::default();
+        assert_eq!(defaults.backdrop, LiquidGlassBackdrop::Silk);
+        assert!((defaults.refract - 1.8).abs() < 1e-6);
+        assert!((defaults.bezel - 1.5).abs() < 1e-6);
+        assert!((defaults.dispersion - 0.14).abs() < 1e-6);
+        assert!((defaults.frost - 0.0).abs() < 1e-6);
+        assert!((defaults.specular - 1.0).abs() < 1e-6);
+        assert!((defaults.shadow - 0.30).abs() < 1e-6);
+        assert!((defaults.tint - 1.0).abs() < 1e-6);
+        assert!(defaults.animate_backdrop);
+
+        assert_eq!(LiquidGlassBackdrop::ALL.len(), 11);
+        for (idx, backdrop) in LiquidGlassBackdrop::ALL.iter().copied().enumerate() {
+            assert_eq!(backdrop.shader_kind(), idx as u32);
+            assert!(!backdrop.label().is_empty());
+            let expected_bright = matches!(
+                backdrop,
+                LiquidGlassBackdrop::Map
+                    | LiquidGlassBackdrop::Grid
+                    | LiquidGlassBackdrop::Pool
+                    | LiquidGlassBackdrop::Gold
+            );
+            assert_eq!(backdrop.is_bright(), expected_bright);
+
+            let cfg = LiquidGlassConfig {
+                backdrop,
+                refract: 2.25,
+                bezel: 1.25,
+                dispersion: 0.22,
+                frost: 1.5,
+                specular: 0.85,
+                shadow: 0.4,
+                tint: 0.75,
+                animate_backdrop: idx % 2 == 0,
+            };
+            let encoded = toml::to_string_pretty(&cfg).expect("serialize liquid glass config");
+            let decoded: LiquidGlassConfig =
+                toml::from_str(&encoded).expect("deserialize liquid glass config");
+            assert_eq!(decoded, cfg);
+        }
+
+        let mut theme = ThemeConfig::preset_liquid_glass();
+        theme.liquid_glass = LiquidGlassConfig {
+            backdrop: LiquidGlassBackdrop::Sunset,
+            refract: 2.4,
+            bezel: 1.9,
+            dispersion: 0.2,
+            frost: 1.2,
+            specular: 0.9,
+            shadow: 0.5,
+            tint: 0.6,
+            animate_backdrop: false,
+        };
+        let custom_lg = theme.liquid_glass;
+        theme.apply_preset(ThemePreset::Nord);
+        assert_eq!(theme.preset, ThemePreset::Nord);
+        assert_eq!(theme.liquid_glass, custom_lg);
+
+        theme.apply_preset(ThemePreset::LiquidGlass);
+        assert_eq!(theme.preset, ThemePreset::LiquidGlass);
+        assert_eq!(theme.liquid_glass, LiquidGlassConfig::default());
     }
 
     #[test]

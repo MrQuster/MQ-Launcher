@@ -541,15 +541,10 @@ fn render_nav_row(
 
         if !is_active && hover_t > 0.02 {
             if style.refraction_border {
-                crate::theme_styles::paint_glass_surface_overlay(
-                    ui.ctx(),
-                    painter,
+                painter.rect_filled(
                     visual_rect,
                     cr,
-                    &style,
-                    tokens,
-                    hover_t * 0.85,
-                    true,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover_t).round() as u8),
                 );
             } else {
                 painter.rect_filled(
@@ -1263,30 +1258,45 @@ pub fn render_sidebar_with_state(
     }
 
     if let Some(target_rect) = active_row_rect {
-        let anim_rect = crate::animation::animate_spring_rect(
-            ui.ctx(),
-            Id::new("mq_sidebar_active_rect"),
-            target_rect,
-            crate::animation::SpringConfig::rect(),
-        );
-        let cr =
-            style.control_corner_radius(anim_rect.height(), CornerRadius::same(NAV_ROW_RADIUS));
         if style.refraction_border {
-            let mut shapes = Vec::new();
-            crate::theme_styles::collect_tinted_glass_pill_shapes(
+            let (anim_rect, speed) = crate::animation::animate_spring_rect_with_velocity(
                 ui.ctx(),
-                anim_rect,
+                Id::new("mq_sidebar_active_rect"),
+                target_rect,
+                crate::animation::SpringConfig::liquid_glass_rect(),
+            );
+            let move_t = (speed / 450.0).clamp(0.0, 1.0);
+            let mag = 1.12 + 0.08 * move_t;
+            let lens_rect = anim_rect.expand2(Vec2::new(2.0 * move_t, 2.5 * move_t));
+            let cr =
+                style.control_corner_radius(lens_rect.height(), CornerRadius::same(NAV_ROW_RADIUS));
+            let tint_rgb = crate::theme::blend_color(Color32::WHITE, tokens.accent, 0.35);
+            let tint =
+                Color32::from_rgba_unmultiplied(tint_rgb.r(), tint_rgb.g(), tint_rgb.b(), 36);
+            let mut shapes = Vec::new();
+            crate::theme_styles::collect_glass_lens_shapes(
+                ui.ctx(),
+                lens_rect,
                 cr,
                 &style,
-                tokens,
-                crate::theme::blend_color(tokens.bg_surface_hover, tokens.accent, 0.28),
-                0.68,
+                tint,
+                12.0,
+                16.0,
+                mag,
                 &mut shapes,
             );
             if !shapes.is_empty() {
                 ui.painter().set(active_indicator_slot, Shape::Vec(shapes));
             }
         } else {
+            let anim_rect = crate::animation::animate_spring_rect(
+                ui.ctx(),
+                Id::new("mq_sidebar_active_rect"),
+                target_rect,
+                crate::animation::SpringConfig::rect(),
+            );
+            let cr =
+                style.control_corner_radius(anim_rect.height(), CornerRadius::same(NAV_ROW_RADIUS));
             let bar_rect = Rect::from_min_max(
                 Pos2::new(anim_rect.left(), anim_rect.top() + 6.0),
                 Pos2::new(anim_rect.left() + 2.5, anim_rect.bottom() - 6.0),

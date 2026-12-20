@@ -5,18 +5,21 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::epaint::{Mesh, Vertex};
 use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{
     Color32, ColorImage, Context, CornerRadius, FontId, Frame, Id, Margin, Painter, Pos2, Rect,
-    Stroke, Style, TextStyle, TextureHandle, TextureOptions, Vec2, Visuals,
+    Shape, Stroke, Style, TextStyle, TextureHandle, TextureOptions, Vec2, Visuals,
 };
-use mq_core::{BackgroundStyle, ThemeConfig, ThemePreset, UiDensity};
+use mq_core::{
+    BackgroundStyle, LiquidGlassBackdrop, LiquidGlassConfig, ThemeConfig, ThemePreset, UiDensity,
+};
 
 use crate::theme_styles::{
-    paint_translucent_clean_backdrop, store_active_backdrop_texture, with_alpha,
-    ActiveBackdropTexture, ThemeStyleParams,
+    clamp_scissor_rect_px, paint_translucent_clean_backdrop, store_active_backdrop_texture,
+    with_alpha, ActiveBackdropTexture, ThemeStyleParams,
 };
 
 /// Curated calm accent swatch preset for customization controls.
@@ -251,25 +254,25 @@ impl Tokens {
         }
     }
 
-    /// Liquid Glass (`Serpantinum v2.5.1` style) — neutral charcoal base with frosted crystal clarity.
+    /// Liquid Glass — deep obsidian stage with high-contrast cream ink and vibrant ember-orange accent.
     pub const fn liquid_glass() -> Self {
         Self {
-            bg_app: Color32::from_rgb(0x10, 0x10, 0x14),
-            bg_sidebar: Color32::from_rgb(0x16, 0x17, 0x1C),
-            bg_surface: Color32::from_rgb(0x1A, 0x1C, 0x24),
-            bg_surface_hover: Color32::from_rgb(0x25, 0x28, 0x34),
-            bg_input: Color32::from_rgb(0x14, 0x16, 0x1C),
-            border: Color32::from_rgb(0x38, 0x3D, 0x4A),
-            border_strong: Color32::from_rgb(0x58, 0x60, 0x73),
-            text: Color32::from_rgb(0xF2, 0xF5, 0xFA),
-            text_muted: Color32::from_rgb(0xB2, 0xBC, 0xCB),
-            text_disabled: Color32::from_rgb(0x6D, 0x75, 0x85),
-            accent: Color32::from_rgb(0xA6, 0xC6, 0xE8),
-            accent_hover: Color32::from_rgb(0x82, 0xA8, 0xCE),
-            accent_text: Color32::from_rgb(0x0D, 0x10, 0x16),
-            danger: Color32::from_rgb(0xEB, 0x5A, 0x65),
+            bg_app: Color32::from_rgb(0x0A, 0x0B, 0x0A),
+            bg_sidebar: Color32::from_rgb(0x0D, 0x0F, 0x0E),
+            bg_surface: Color32::from_rgb(0x0E, 0x10, 0x12),
+            bg_surface_hover: Color32::from_rgb(0x1B, 0x1E, 0x22),
+            bg_input: Color32::from_rgb(0x09, 0x0A, 0x0B),
+            border: Color32::from_rgb(0x2B, 0x2E, 0x31),
+            border_strong: Color32::from_rgb(0x45, 0x4A, 0x4F),
+            text: Color32::from_rgb(0xF4, 0xF4, 0xF1),
+            text_muted: Color32::from_rgb(0xB8, 0xB8, 0xB4),
+            text_disabled: Color32::from_rgb(0x6D, 0x6E, 0x6B),
+            accent: Color32::from_rgb(0xFF, 0x68, 0x2E),
+            accent_hover: Color32::from_rgb(0xD9, 0x52, 0x1E),
+            accent_text: Color32::from_rgb(0x14, 0x08, 0x04),
+            danger: Color32::from_rgb(0xFF, 0x5A, 0x5F),
             warning: Color32::from_rgb(0xF5, 0xAD, 0x36),
-            success: Color32::from_rgb(0x52, 0xC4, 0x8E),
+            success: Color32::from_rgb(0x4D, 0xD0, 0x8A),
         }
     }
 
@@ -464,10 +467,9 @@ pub fn build_visuals_from_config(cfg: &ThemeConfig) -> Visuals {
         Visuals::dark()
     };
 
-    let card_r_u8 = crate::state::safe_clamp_f32(cfg.corner_radius, 0.0, 16.0).round() as u8;
     let btn_r_u8 =
         (crate::state::safe_clamp_f32(cfg.corner_radius, 0.0, 16.0) * 0.75).round() as u8;
-    let card_radius = style.card_corner_radius(card_r_u8 as f32);
+    let card_radius = style.card_corner_radius(cfg.corner_radius);
     let btn_radius = style.control_corner_radius(32.0, CornerRadius::same(btn_r_u8.min(12)));
 
     let win_fill = style.window_fill(&tokens);
@@ -475,7 +477,7 @@ pub fn build_visuals_from_config(cfg: &ThemeConfig) -> Visuals {
     let surf_hover = style.surface_hover_fill(&tokens);
     let inp_fill = style.input_fill(&tokens);
     let border_col = if style.refraction_border {
-        blend_color(tokens.border, Color32::WHITE, 0.22)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 32)
     } else {
         tokens.border
     };
@@ -733,40 +735,90 @@ struct CachedBackdrop {
     size: [usize; 2],
 }
 
-/// GPU uniform payload for the `liquid_glass.wgsl` fragment shader (128 bytes, 16-byte aligned).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct LiquidGlassUniforms {
-    pub rect_min: [f32; 2],
-    pub rect_size: [f32; 2],
-    pub screen_size: [f32; 2],
-    pub light_dir: [f32; 2],
-    pub uv_min: [f32; 2],
-    pub uv_size: [f32; 2],
-    pub backdrop_min: [f32; 2],
-    pub backdrop_size: [f32; 2],
-    pub tint_color: [f32; 4],
-    pub corner_radius: f32,
-    pub bevel_width: f32,
-    pub ior_strength: f32,
-    pub dispersion: f32,
-    pub cursor_pos: [f32; 2],
-    pub spec_radius: f32,
-    pub hover_t: f32,
-    /// `[has_backdrop, glass_opacity, chroma_strength, 0.0]`.
-    pub mode_params: [f32; 4],
+pub const MAX_BG_MIPS: u32 = 6;
+pub const MAX_SCENE_PANELS: usize = 32;
+pub const MAX_SCENE_FILLS: usize = 24;
+
+/// Active procedural or image backdrop descriptor consumed by `GlassStageBackgroundCallback` and
+/// glass element callbacks for the current frame.
+#[derive(Clone)]
+pub struct ActiveGlassStage {
+    pub has_backdrop: bool,
+    pub kind: u32,
+    pub time_sec: f32,
+    pub custom_img: Option<GpuBackdropSource>,
+    pub dim_rgb: [f32; 3],
+    pub dim_alpha: f32,
+    pub window_alpha: f32,
+    pub is_bright: bool,
+    pub glass_cfg: LiquidGlassConfig,
+    pub generation: u64,
 }
 
+/// Per-element dynamic GPU uniform payload for `liquid_glass.wgsl` (96 bytes, 6 x `vec4<f32>`).
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct BlurUniforms {
-    texel_step: [f32; 2],
-    radius: f32,
-    _pad: f32,
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GlassElementUniforms {
+    /// `.xy = center (px)`, `.zw = half-size (px)`.
+    pub rect_center_half: [f32; 4],
+    /// `.x = refract_px (or thick depth_px)`, `.y = bezel_px`, `.z = frost_lod / mag`, `.w = radius_px`.
+    pub params: [f32; 4],
+    /// `.rgb = sRGB tint`, `.a = tint alpha`.
+    pub tint: [f32; 4],
+    /// `.xy = tilt (rx, ry rad)`, `.zw = tap local offset from center (px, Y-down)`.
+    pub thick_tilt_tap: [f32; 4],
+    /// `.x = tap_age (sec)`, `.y = tap_strength`, `.z = hover_t`, `.w = opacity`.
+    pub state: [f32; 4],
+    /// `.x = elem_kind (0=Panel,1=Lens,2=Thick,3=TransparentPanel)`, `.y = shadow_on`, `.z = flags`, `.w = spec_scale`.
+    pub meta: [f32; 4],
+}
+
+/// Panel geometry & optical properties uploaded into [`SceneData`] (48 bytes, 3 x `vec4<f32>`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ScenePanel {
+    pub rect_center_half: [f32; 4],
+    pub params: [f32; 4],
+    pub tint: [f32; 4],
+}
+
+/// Pill fill shape uploaded into [`SceneData`] so lenses & thick slabs refract controls (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SceneFill {
+    pub rect_center_half: [f32; 4],
+    pub color: [f32; 4],
+}
+
+/// Shared per-frame scene uniform buffer (2368 bytes, well under the 16 KiB WebGL2 limit).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SceneData {
+    /// `.xy = screen size (px)`, `.z = dpr`, `.w = time (sec)`.
+    pub screen_dpr_time: [f32; 4],
+    /// `(refract_scale, dispersion, specular, frost_add)`.
+    pub g1: [f32; 4],
+    /// `(bezel_scale, blur_lod_split, tint_scale, shadow_strength)`.
+    pub g2: [f32; 4],
+    /// `.x = split_x (px)`, `.y = panel_count`, `.z = fill_count`, `.w = backdrop_is_bright`.
+    pub counts_split: [f32; 4],
+    pub panels: [ScenePanel; MAX_SCENE_PANELS],
+    pub fills: [SceneFill; MAX_SCENE_FILLS],
+}
+
+/// Fullscreen backdrop generation / downsample / present uniform payload (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct BgUniforms {
+    res_time_dpr: [f32; 4],
+    img_kind: [f32; 4],
+    dim_rgb_alpha: [f32; 4],
+    src_texel_extra: [f32; 4],
 }
 
 const WGPU_GLASS_AVAILABLE_KEY: &str = "mq_wgpu_liquid_glass_available";
 const ACTIVE_GPU_BACKDROP_KEY: &str = "mq_active_gpu_glass_backdrop";
+const ACTIVE_GLASS_STAGE_KEY: &str = "mq_active_glass_stage";
 
 /// Returns `true` when `egui_wgpu::CallbackResources` has initialized GPU Liquid Glass pipelines.
 #[inline]
@@ -795,39 +847,74 @@ pub fn active_gpu_backdrop(ctx: &Context) -> Option<ActiveGpuBackdrop> {
     })
 }
 
-/// Persistent `wgpu` pipelines, cached sharp & GPU-blurred wallpaper textures, and dynamic uniform
-/// ring buffer stored inside [`egui_wgpu::CallbackResources`].
+/// Stores the active Liquid Glass stage configuration for the current frame.
+#[inline]
+pub fn store_active_glass_stage(ctx: &Context, stage: Option<ActiveGlassStage>) {
+    let key = Id::new(ACTIVE_GLASS_STAGE_KEY);
+    ctx.data_mut(|d| {
+        d.insert_temp(key, stage);
+    });
+}
+
+/// Returns the active Liquid Glass stage configuration for the current frame, if any.
+#[inline]
+pub fn active_glass_stage(ctx: &Context) -> Option<ActiveGlassStage> {
+    ctx.data(|d| {
+        d.get_temp::<Option<ActiveGlassStage>>(Id::new(ACTIVE_GLASS_STAGE_KEY))
+            .flatten()
+    })
+}
+
+/// Persistent `wgpu` pipelines, mipmapped stage backdrop texture, custom image texture,
+/// dynamic element uniform buffer, and shared `SceneData` uniform buffer.
 pub struct LiquidGlassGpuResources {
-    blur_pipeline: wgpu::RenderPipeline,
-    blur_bind_group_layout: wgpu::BindGroupLayout,
-    blur_u_h1: wgpu::Buffer,
-    blur_u_v1: wgpu::Buffer,
-    blur_u_h2: wgpu::Buffer,
-    blur_u_v2: wgpu::Buffer,
+    bg_bind_group_layout: wgpu::BindGroupLayout,
+    bg_gen_pipeline: wgpu::RenderPipeline,
+    downsample_pipeline: wgpu::RenderPipeline,
+    bg_present_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
     glass_bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    sharp_texture: wgpu::Texture,
-    sharp_view: wgpu::TextureView,
-    blur_temp_texture: wgpu::Texture,
-    blur_temp_view: wgpu::TextureView,
-    blurred_texture: wgpu::Texture,
-    blurred_view: wgpu::TextureView,
+    bg_sampler: wgpu::Sampler,
+    img_sampler: wgpu::Sampler,
+    _bg_texture: wgpu::Texture,
+    bg_full_view: wgpu::TextureView,
+    mip_views: Vec<wgpu::TextureView>,
+    bg_size: [u32; 2],
+    bg_mip_count: u32,
+    custom_img_texture: wgpu::Texture,
+    custom_img_view: wgpu::TextureView,
+    custom_img_size: [u32; 2],
+    loaded_img_key: String,
+    bg_gen_u_buf: wgpu::Buffer,
+    bg_present_u_buf: wgpu::Buffer,
+    downsample_u_bufs: Vec<wgpu::Buffer>,
+    bg_gen_bind_group: wgpu::BindGroup,
+    bg_present_bind_group: wgpu::BindGroup,
+    downsample_bind_groups: Vec<wgpu::BindGroup>,
     glass_uniform_buffer: wgpu::Buffer,
     glass_uniform_capacity: usize,
-    glass_bind_group: wgpu::BindGroup,
     uniform_stride: usize,
+    scene_uniform_buffer: wgpu::Buffer,
+    glass_bind_group: wgpu::BindGroup,
     staging_bytes: Vec<u8>,
+    scene_panels: Vec<ScenePanel>,
+    scene_fills: Vec<SceneFill>,
+    scene_screen_dpr_time: [f32; 4],
+    scene_g1: [f32; 4],
+    scene_g2: [f32; 4],
+    scene_split_x_px: f32,
+    scene_is_bright: f32,
     current_gen: Option<u64>,
+    stage_synced: bool,
     frame_flushed: bool,
-    loaded_key: String,
-    sharp_size: [u32; 2],
-    blur_size: [u32; 2],
-    loaded_window_px: [u32; 2],
+    loaded_bg_kind: u32,
+    loaded_bg_time: f32,
+    loaded_bg_dpr: f32,
+    bg_dirty: bool,
 }
 
 impl LiquidGlassGpuResources {
-    /// Compiles WGSL shaders and allocates initial sharp/blurred textures and dynamic uniform buffer.
+    /// Compiles WGSL shaders and allocates initial stage backdrop, mip chain, and uniform buffers.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -839,8 +926,20 @@ impl LiquidGlassGpuResources {
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("mq_liquid_glass_sampler"),
+        // MirrorRepeat prevents edge smearing when panel rims sample past viewport bounds.
+        let bg_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mq_liquid_glass_bg_sampler"),
+            address_mode_u: wgpu::AddressMode::MirrorRepeat,
+            address_mode_v: wgpu::AddressMode::MirrorRepeat,
+            address_mode_w: wgpu::AddressMode::MirrorRepeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let img_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mq_liquid_glass_img_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
@@ -850,9 +949,10 @@ impl LiquidGlassGpuResources {
             ..Default::default()
         });
 
-        let blur_bind_group_layout =
+        let bg_uniform_size = std::mem::size_of::<BgUniforms>() as u64;
+        let bg_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("mq_glass_blur_bgl"),
+                label: Some("mq_glass_bg_bgl"),
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
@@ -860,9 +960,7 @@ impl LiquidGlassGpuResources {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<BlurUniforms>() as u64,
-                            ),
+                            min_binding_size: wgpu::BufferSize::new(bg_uniform_size),
                         },
                         count: None,
                     },
@@ -885,18 +983,71 @@ impl LiquidGlassGpuResources {
                 ],
             });
 
-        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mq_glass_blur_pl"),
-            bind_group_layouts: &[&blur_bind_group_layout],
+        let bg_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mq_glass_bg_pl"),
+            bind_group_layouts: &[&bg_bind_group_layout],
             push_constant_ranges: &[],
         });
 
-        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mq_glass_blur_pipeline"),
-            layout: Some(&blur_pipeline_layout),
+        let make_offscreen_pipeline = |label: &str, fs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&bg_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let bg_gen_pipeline = make_offscreen_pipeline("mq_glass_bg_gen_pipeline", "fs_bg_gen");
+        let downsample_pipeline =
+            make_offscreen_pipeline("mq_glass_downsample_pipeline", "fs_downsample");
+
+        let premul_over_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        let bg_present_entry = if target_format.is_srgb() {
+            "fs_bg_present_linear"
+        } else {
+            "fs_bg_present_gamma"
+        };
+        let bg_present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mq_glass_bg_present_pipeline"),
+            layout: Some(&bg_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_blur"),
+                entry_point: Some("vs_fullscreen"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -908,11 +1059,11 @@ impl LiquidGlassGpuResources {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_blur"),
+                entry_point: Some(bg_present_entry),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
+                    format: target_format,
+                    blend: Some(premul_over_blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -920,7 +1071,8 @@ impl LiquidGlassGpuResources {
             cache: None,
         });
 
-        let uniform_size = std::mem::size_of::<LiquidGlassUniforms>() as u64;
+        let elem_uniform_size = std::mem::size_of::<GlassElementUniforms>() as u64;
+        let scene_uniform_size = std::mem::size_of::<SceneData>() as u64;
         let glass_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("mq_liquid_glass_bgl"),
@@ -931,17 +1083,17 @@ impl LiquidGlassGpuResources {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: true,
-                            min_binding_size: wgpu::BufferSize::new(uniform_size),
+                            min_binding_size: wgpu::BufferSize::new(elem_uniform_size),
                         },
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(scene_uniform_size),
                         },
                         count: None,
                     },
@@ -972,9 +1124,9 @@ impl LiquidGlassGpuResources {
             });
 
         let glass_entry = if target_format.is_srgb() {
-            "fs_main_linear"
+            "fs_glass_linear"
         } else {
-            "fs_main_gamma"
+            "fs_glass_gamma"
         };
 
         let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -982,7 +1134,7 @@ impl LiquidGlassGpuResources {
             layout: Some(&glass_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some("vs_glass"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -1003,18 +1155,7 @@ impl LiquidGlassGpuResources {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
+                    blend: Some(premul_over_blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -1022,46 +1163,72 @@ impl LiquidGlassGpuResources {
             cache: None,
         });
 
-        let make_blur_buf = |label: &str| {
+        let make_bg_buf = |label: &str| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: std::mem::size_of::<BlurUniforms>() as u64,
+                size: bg_uniform_size,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
+        let bg_gen_u_buf = make_bg_buf("mq_bg_gen_u");
+        let bg_present_u_buf = make_bg_buf("mq_bg_present_u");
+        let downsample_u_bufs: Vec<wgpu::Buffer> = (1..MAX_BG_MIPS)
+            .map(|k| make_bg_buf(&format!("mq_bg_ds_u_{k}")))
+            .collect();
 
-        let (sharp_texture, sharp_view) = Self::create_rgba_texture(device, "mq_glass_sharp", 4, 4);
-        let (blur_temp_texture, blur_temp_view) =
-            Self::create_rgba_texture(device, "mq_glass_blur_tmp", 4, 4);
-        let (blurred_texture, blurred_view) =
-            Self::create_rgba_texture(device, "mq_glass_blurred", 4, 4);
+        let (_bg_texture, bg_full_view, mip_views, bg_mip_count) =
+            Self::create_bg_mip_texture(device, 4, 4);
+        let (custom_img_texture, custom_img_view) =
+            Self::create_img_texture(device, "mq_glass_custom_img", 4, 4);
 
-        let fallback_px = vec![24_u8; 4 * 4 * 4];
-        for tex in [&sharp_texture, &blur_temp_texture, &blurred_texture] {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &fallback_px,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * 4),
-                    rows_per_image: Some(4),
-                },
-                wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        let fallback_px = vec![16_u8; 4 * 4 * 4];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &custom_img_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &fallback_px,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * 4),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let bg_gen_bind_group = Self::build_bg_bind_group(
+            device,
+            &bg_bind_group_layout,
+            &bg_gen_u_buf,
+            &custom_img_view,
+            &img_sampler,
+            "mq_bg_gen_bg",
+        );
+        let bg_present_bind_group = Self::build_bg_bind_group(
+            device,
+            &bg_bind_group_layout,
+            &bg_present_u_buf,
+            &mip_views[0],
+            &img_sampler,
+            "mq_bg_present_bg",
+        );
+        let downsample_bind_groups = Self::build_downsample_bind_groups(
+            device,
+            &bg_bind_group_layout,
+            &downsample_u_bufs,
+            &mip_views,
+            &img_sampler,
+        );
 
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
-        let uniform_stride = (std::mem::size_of::<LiquidGlassUniforms>()).div_ceil(align) * align;
+        let uniform_stride = (std::mem::size_of::<GlassElementUniforms>()).div_ceil(align) * align;
         let glass_uniform_capacity = uniform_stride * 64;
         let glass_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mq_glass_dynamic_uniforms"),
@@ -1070,46 +1237,128 @@ impl LiquidGlassGpuResources {
             mapped_at_creation: false,
         });
 
+        let scene_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mq_glass_scene_uniform"),
+            size: scene_uniform_size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let glass_bind_group = Self::build_glass_bind_group(
             device,
             &glass_bind_group_layout,
             &glass_uniform_buffer,
-            &sharp_view,
-            &blurred_view,
-            &sampler,
+            &scene_uniform_buffer,
+            &bg_full_view,
+            &bg_sampler,
         );
 
+        let defaults = LiquidGlassConfig::default();
         Self {
-            blur_pipeline,
-            blur_bind_group_layout,
-            blur_u_h1: make_blur_buf("mq_blur_u_h1"),
-            blur_u_v1: make_blur_buf("mq_blur_u_v1"),
-            blur_u_h2: make_blur_buf("mq_blur_u_h2"),
-            blur_u_v2: make_blur_buf("mq_blur_u_v2"),
+            bg_bind_group_layout,
+            bg_gen_pipeline,
+            downsample_pipeline,
+            bg_present_pipeline,
             glass_pipeline,
             glass_bind_group_layout,
-            sampler,
-            sharp_texture,
-            sharp_view,
-            blur_temp_texture,
-            blur_temp_view,
-            blurred_texture,
-            blurred_view,
+            bg_sampler,
+            img_sampler,
+            _bg_texture,
+            bg_full_view,
+            mip_views,
+            bg_size: [4, 4],
+            bg_mip_count,
+            custom_img_texture,
+            custom_img_view,
+            custom_img_size: [4, 4],
+            loaded_img_key: String::new(),
+            bg_gen_u_buf,
+            bg_present_u_buf,
+            downsample_u_bufs,
+            bg_gen_bind_group,
+            bg_present_bind_group,
+            downsample_bind_groups,
             glass_uniform_buffer,
             glass_uniform_capacity,
-            glass_bind_group,
             uniform_stride,
+            scene_uniform_buffer,
+            glass_bind_group,
             staging_bytes: Vec::with_capacity(glass_uniform_capacity),
+            scene_panels: Vec::with_capacity(MAX_SCENE_PANELS),
+            scene_fills: Vec::with_capacity(MAX_SCENE_FILLS),
+            scene_screen_dpr_time: [1.0, 1.0, 1.0, 0.0],
+            scene_g1: [
+                defaults.refract,
+                defaults.dispersion,
+                defaults.specular,
+                defaults.frost,
+            ],
+            scene_g2: [defaults.bezel, 4.0, defaults.tint, defaults.shadow],
+            scene_split_x_px: -1.0e6,
+            scene_is_bright: 0.0,
             current_gen: None,
+            stage_synced: false,
             frame_flushed: false,
-            loaded_key: String::new(),
-            sharp_size: [4, 4],
-            blur_size: [4, 4],
-            loaded_window_px: [0, 0],
+            loaded_bg_kind: u32::MAX,
+            loaded_bg_time: f32::NAN,
+            loaded_bg_dpr: 0.0,
+            bg_dirty: true,
         }
     }
 
-    fn create_rgba_texture(
+    fn compute_mip_count(width: u32, height: u32) -> u32 {
+        let max_side = width.max(height).max(1);
+        ((max_side as f32).log2().floor() as u32 + 1).clamp(1, MAX_BG_MIPS)
+    }
+
+    fn create_bg_mip_texture(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> (
+        wgpu::Texture,
+        wgpu::TextureView,
+        Vec<wgpu::TextureView>,
+        u32,
+    ) {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
+        let mip_count = Self::compute_mip_count(w, h);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mq_glass_stage_bg"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let full_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("mq_glass_stage_bg_full"),
+            base_mip_level: 0,
+            mip_level_count: Some(mip_count),
+            ..Default::default()
+        });
+        let mip_views: Vec<wgpu::TextureView> = (0..mip_count)
+            .map(|k| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some(&format!("mq_glass_stage_bg_mip_{k}")),
+                    base_mip_level: k,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        (texture, full_view, mip_views, mip_count)
+    }
+
+    fn create_img_texture(
         device: &wgpu::Device,
         label: &str,
         width: u32,
@@ -1127,24 +1376,73 @@ impl LiquidGlassGpuResources {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
     }
 
+    fn build_bg_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buffer: &wgpu::Buffer,
+        tex_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        label: &str,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    fn build_downsample_bind_groups(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        u_bufs: &[wgpu::Buffer],
+        mip_views: &[wgpu::TextureView],
+        sampler: &wgpu::Sampler,
+    ) -> Vec<wgpu::BindGroup> {
+        let mut bgs = Vec::with_capacity(mip_views.len().saturating_sub(1));
+        for k in 1..mip_views.len() {
+            if let Some(u_buf) = u_bufs.get(k - 1) {
+                bgs.push(Self::build_bg_bind_group(
+                    device,
+                    layout,
+                    u_buf,
+                    &mip_views[k - 1],
+                    sampler,
+                    &format!("mq_bg_ds_bg_{k}"),
+                ));
+            }
+        }
+        bgs
+    }
+
     fn build_glass_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
-        sharp_view: &wgpu::TextureView,
-        blurred_view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
+        scene_buffer: &wgpu::Buffer,
+        bg_view: &wgpu::TextureView,
+        bg_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
-        let binding_len = std::mem::size_of::<LiquidGlassUniforms>() as u64;
+        let binding_len = std::mem::size_of::<GlassElementUniforms>() as u64;
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mq_liquid_glass_bg"),
             layout,
@@ -1159,31 +1457,87 @@ impl LiquidGlassGpuResources {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(sharp_view),
+                    resource: scene_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(blurred_view),
+                    resource: wgpu::BindingResource::TextureView(bg_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: wgpu::BindingResource::Sampler(bg_sampler),
                 },
             ],
         })
     }
 
-    /// Ensures per-frame dynamic uniform staging starts cleanly on frame `gen`.
+    /// Resets per-frame staging arrays cleanly when advancing to frame generation `gen`.
     pub fn begin_frame_if_needed(&mut self, gen: u64) {
         if self.current_gen != Some(gen) {
             self.current_gen = Some(gen);
+            self.stage_synced = false;
             self.frame_flushed = false;
             self.staging_bytes.clear();
+            self.scene_panels.clear();
+            self.scene_fills.clear();
+            self.scene_split_x_px = -1.0e6;
         }
     }
 
-    /// Appends one panel's `LiquidGlassUniforms` padded to `min_uniform_buffer_offset_alignment`.
-    pub fn push_uniforms(&mut self, uniforms: &LiquidGlassUniforms) -> u32 {
+    /// Updates global optical parameters stored in `SceneData` header for the current frame.
+    pub fn update_scene_header(
+        &mut self,
+        window_px: [u32; 2],
+        dpr: f32,
+        time_sec: f32,
+        cfg: &LiquidGlassConfig,
+        is_bright: bool,
+    ) {
+        let safe_dpr = if dpr.is_finite() {
+            dpr.clamp(0.5, 8.0)
+        } else {
+            1.0
+        };
+        self.scene_screen_dpr_time = [
+            window_px[0].max(1) as f32,
+            window_px[1].max(1) as f32,
+            safe_dpr,
+            time_sec,
+        ];
+        self.scene_g1 = [cfg.refract, cfg.dispersion, cfg.specular, cfg.frost];
+        self.scene_g2 = [
+            cfg.bezel,
+            (24.0 * safe_dpr).max(1.0).log2() - 0.6,
+            cfg.tint,
+            cfg.shadow,
+        ];
+        self.scene_is_bright = if is_bright { 1.0 } else { 0.0 };
+    }
+
+    /// Records an active Split Compare divider position (physical px) for elements opting in via flag bit 1.
+    #[inline]
+    pub fn set_scene_split_x(&mut self, split_x_px: f32) {
+        if split_x_px.is_finite() {
+            self.scene_split_x_px = split_x_px;
+        }
+    }
+
+    /// Registers a glass panel in the scene buffer so lenses and thick slabs can refract it.
+    pub fn push_scene_panel(&mut self, panel: ScenePanel) {
+        if self.scene_panels.len() < MAX_SCENE_PANELS {
+            self.scene_panels.push(panel);
+        }
+    }
+
+    /// Registers a flat pill fill (slider/toggle track, input well) so lenses can refract it.
+    pub fn push_scene_fill(&mut self, fill: SceneFill) {
+        if self.scene_fills.len() < MAX_SCENE_FILLS {
+            self.scene_fills.push(fill);
+        }
+    }
+
+    /// Appends one element's `GlassElementUniforms` padded to `min_uniform_buffer_offset_alignment`.
+    pub fn push_element_uniforms(&mut self, uniforms: &GlassElementUniforms) -> u32 {
         let aligned = self.staging_bytes.len().div_ceil(self.uniform_stride) * self.uniform_stride;
         self.staging_bytes.resize(aligned + self.uniform_stride, 0);
         let bytes = bytemuck::bytes_of(uniforms);
@@ -1191,203 +1545,243 @@ impl LiquidGlassGpuResources {
         aligned as u32
     }
 
-    /// Uploads all staged panel uniforms for this frame in a single buffer write before `paint()`.
-    pub fn flush_uniforms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.frame_flushed || self.staging_bytes.is_empty() {
+    /// Uploads staged element uniforms and `SceneData` once before any `paint()` executes.
+    pub fn flush_frame_buffers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.frame_flushed {
             return;
         }
-        if self.staging_bytes.len() > self.glass_uniform_capacity {
-            let new_cap = self
-                .staging_bytes
-                .len()
-                .next_power_of_two()
-                .max(self.uniform_stride * 64);
-            self.glass_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mq_glass_dynamic_uniforms"),
-                size: new_cap as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.glass_uniform_capacity = new_cap;
-            self.glass_bind_group = Self::build_glass_bind_group(
-                device,
-                &self.glass_bind_group_layout,
-                &self.glass_uniform_buffer,
-                &self.sharp_view,
-                &self.blurred_view,
-                &self.sampler,
-            );
+        if !self.staging_bytes.is_empty() {
+            if self.staging_bytes.len() > self.glass_uniform_capacity {
+                let new_cap = self
+                    .staging_bytes
+                    .len()
+                    .next_power_of_two()
+                    .max(self.uniform_stride * 64);
+                self.glass_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mq_glass_dynamic_uniforms"),
+                    size: new_cap as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.glass_uniform_capacity = new_cap;
+                self.glass_bind_group = Self::build_glass_bind_group(
+                    device,
+                    &self.glass_bind_group_layout,
+                    &self.glass_uniform_buffer,
+                    &self.scene_uniform_buffer,
+                    &self.bg_full_view,
+                    &self.bg_sampler,
+                );
+            }
+            queue.write_buffer(&self.glass_uniform_buffer, 0, &self.staging_bytes);
         }
-        queue.write_buffer(&self.glass_uniform_buffer, 0, &self.staging_bytes);
+
+        let panel_count = self.scene_panels.len().min(MAX_SCENE_PANELS);
+        let fill_count = self.scene_fills.len().min(MAX_SCENE_FILLS);
+        let mut scene: SceneData = bytemuck::Zeroable::zeroed();
+        scene.screen_dpr_time = self.scene_screen_dpr_time;
+        scene.g1 = self.scene_g1;
+        scene.g2 = self.scene_g2;
+        scene.counts_split = [
+            self.scene_split_x_px,
+            panel_count as f32,
+            fill_count as f32,
+            self.scene_is_bright,
+        ];
+        scene.panels[..panel_count].copy_from_slice(&self.scene_panels[..panel_count]);
+        scene.fills[..fill_count].copy_from_slice(&self.scene_fills[..fill_count]);
+        queue.write_buffer(&self.scene_uniform_buffer, 0, bytemuck::bytes_of(&scene));
         self.frame_flushed = true;
     }
 
-    /// Returns whether `offset` is an aligned in-bounds dynamic offset for `LiquidGlassUniforms`.
+    /// Returns whether `offset` is an aligned in-bounds dynamic offset for `GlassElementUniforms`.
     #[inline]
     pub fn is_valid_uniform_offset(&self, offset: u32) -> bool {
         let off = offset as usize;
         let stride = self.uniform_stride.max(1);
         off.is_multiple_of(stride)
             && off
-                .checked_add(std::mem::size_of::<LiquidGlassUniforms>())
+                .checked_add(std::mem::size_of::<GlassElementUniforms>())
                 .is_some_and(|end| end <= self.glass_uniform_capacity)
     }
 
-    /// Uploads wallpaper sharp pixels when changed and executes 4-pass GPU separable blur
-    /// only when wallpaper changes or window size changes.
-    pub fn sync_backdrop(
+    /// Generates the stage backdrop into `bg_texture` mip 0 and runs 4-tap tent downsampling across
+    /// all mip levels when backdrop kind, size, DPR, custom image, or animation time changes.
+    pub fn sync_stage_backdrop(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        source: &GpuBackdropSource,
+        stage: &ActiveGlassStage,
         window_px: [u32; 2],
+        dpr: f32,
     ) {
-        if window_px[0] == 0 || window_px[1] == 0 || source.width == 0 || source.height == 0 {
+        if window_px[0] == 0 || window_px[1] == 0 || !stage.has_backdrop {
             return;
         }
+        if self.stage_synced {
+            return;
+        }
+        self.stage_synced = true;
+
+        let safe_dpr = if dpr.is_finite() {
+            dpr.clamp(0.5, 8.0)
+        } else {
+            1.0
+        };
+        self.update_scene_header(
+            window_px,
+            safe_dpr,
+            stage.time_sec,
+            &stage.glass_cfg,
+            stage.is_bright,
+        );
+
         let max_dim = device.limits().max_texture_dimension_2d.max(256);
-        let target_w = (window_px[0] / 2).clamp(160, 960).min(max_dim).max(1);
-        let target_h = (window_px[1] / 2).clamp(120, 640).min(max_dim).max(1);
-        let target_blur = [target_w, target_h];
+        let target_w = window_px[0].clamp(1, max_dim);
+        let target_h = window_px[1].clamp(1, max_dim);
 
-        let (upload_w, upload_h, resized_rgba) =
-            downscale_rgba_if_exceeds(&source.rgba, source.width, source.height, max_dim);
-        if upload_w == 0 || upload_h == 0 {
-            return;
+        let mut rebuild_bg_bgs = false;
+        let mut rebuild_gen_bg = false;
+
+        if self.bg_size != [target_w, target_h] {
+            let (tex, full_view, mip_views, mip_count) =
+                Self::create_bg_mip_texture(device, target_w, target_h);
+            self._bg_texture = tex;
+            self.bg_full_view = full_view;
+            self.mip_views = mip_views;
+            self.bg_size = [target_w, target_h];
+            self.bg_mip_count = mip_count;
+            rebuild_bg_bgs = true;
+            self.bg_dirty = true;
         }
 
-        let key_changed = self.loaded_key != source.key || self.sharp_size != [upload_w, upload_h];
-        let size_changed = self.blur_size != target_blur || self.loaded_window_px != window_px;
-
-        if !key_changed && !size_changed {
-            return;
-        }
-
-        let mut rebuild_bg = false;
-
-        if key_changed {
-            let upload_bytes: &[u8] = resized_rgba.as_deref().unwrap_or(&source.rgba);
-            let expected_len = (upload_w as usize)
-                .saturating_mul(upload_h as usize)
-                .saturating_mul(4);
-            let bytes_per_row = upload_w.checked_mul(4);
-            if let Some(bpr) = bytes_per_row {
-                if expected_len > 0 && upload_bytes.len() >= expected_len {
-                    if self.sharp_size != [upload_w, upload_h] {
-                        let (tex, view) =
-                            Self::create_rgba_texture(device, "mq_glass_sharp", upload_w, upload_h);
-                        self.sharp_texture = tex;
-                        self.sharp_view = view;
-                        self.sharp_size = [upload_w, upload_h];
-                        rebuild_bg = true;
+        if stage.kind == 12 {
+            if let Some(ref src) = stage.custom_img {
+                let (upload_w, upload_h, resized_rgba) =
+                    downscale_rgba_if_exceeds(&src.rgba, src.width, src.height, max_dim);
+                if upload_w > 0
+                    && upload_h > 0
+                    && (self.loaded_img_key != src.key
+                        || self.custom_img_size != [upload_w, upload_h])
+                {
+                    let upload_bytes: &[u8] = resized_rgba.as_deref().unwrap_or(&src.rgba);
+                    let expected_len = (upload_w as usize)
+                        .saturating_mul(upload_h as usize)
+                        .saturating_mul(4);
+                    if let Some(bpr) = upload_w.checked_mul(4) {
+                        if upload_bytes.len() >= expected_len {
+                            if self.custom_img_size != [upload_w, upload_h] {
+                                let (tex, view) = Self::create_img_texture(
+                                    device,
+                                    "mq_glass_custom_img",
+                                    upload_w,
+                                    upload_h,
+                                );
+                                self.custom_img_texture = tex;
+                                self.custom_img_view = view;
+                                self.custom_img_size = [upload_w, upload_h];
+                                rebuild_gen_bg = true;
+                            }
+                            queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &self.custom_img_texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                &upload_bytes[..expected_len],
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(bpr),
+                                    rows_per_image: Some(upload_h),
+                                },
+                                wgpu::Extent3d {
+                                    width: upload_w,
+                                    height: upload_h,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            self.loaded_img_key = src.key.clone();
+                            self.bg_dirty = true;
+                        }
                     }
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.sharp_texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &upload_bytes[..expected_len],
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(bpr),
-                            rows_per_image: Some(upload_h),
-                        },
-                        wgpu::Extent3d {
-                            width: upload_w,
-                            height: upload_h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
                 }
             }
-            self.loaded_key = source.key.clone();
         }
 
-        if self.blur_size != target_blur {
-            let (tmp_tex, tmp_view) =
-                Self::create_rgba_texture(device, "mq_glass_blur_tmp", target_w, target_h);
-            let (out_tex, out_view) =
-                Self::create_rgba_texture(device, "mq_glass_blurred", target_w, target_h);
-            self.blur_temp_texture = tmp_tex;
-            self.blur_temp_view = tmp_view;
-            self.blurred_texture = out_tex;
-            self.blurred_view = out_view;
-            self.blur_size = target_blur;
-            rebuild_bg = true;
+        if rebuild_gen_bg {
+            self.bg_gen_bind_group = Self::build_bg_bind_group(
+                device,
+                &self.bg_bind_group_layout,
+                &self.bg_gen_u_buf,
+                &self.custom_img_view,
+                &self.img_sampler,
+                "mq_bg_gen_bg",
+            );
         }
 
-        self.loaded_window_px = window_px;
-
-        let dx = 1.0 / (target_w as f32);
-        let dy = 1.0 / (target_h as f32);
-        let pass_params = [
-            (&self.blur_u_h1, [dx, 0.0], 2.2_f32),
-            (&self.blur_u_v1, [0.0, dy], 2.2_f32),
-            (&self.blur_u_h2, [dx, 0.0], 3.4_f32),
-            (&self.blur_u_v2, [0.0, dy], 3.4_f32),
-        ];
-        for (buf, step, rad) in pass_params {
-            let u = BlurUniforms {
-                texel_step: step,
-                radius: rad,
-                _pad: 0.0,
-            };
-            queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
+        if rebuild_bg_bgs {
+            self.bg_present_bind_group = Self::build_bg_bind_group(
+                device,
+                &self.bg_bind_group_layout,
+                &self.bg_present_u_buf,
+                &self.mip_views[0],
+                &self.img_sampler,
+                "mq_bg_present_bg",
+            );
+            self.downsample_bind_groups = Self::build_downsample_bind_groups(
+                device,
+                &self.bg_bind_group_layout,
+                &self.downsample_u_bufs,
+                &self.mip_views,
+                &self.img_sampler,
+            );
+            self.glass_bind_group = Self::build_glass_bind_group(
+                device,
+                &self.glass_bind_group_layout,
+                &self.glass_uniform_buffer,
+                &self.scene_uniform_buffer,
+                &self.bg_full_view,
+                &self.bg_sampler,
+            );
         }
 
-        let passes = [
-            (
-                &self.blur_u_h1,
-                &self.sharp_view,
-                &self.blur_temp_view,
-                "mq_blur_h1",
-            ),
-            (
-                &self.blur_u_v1,
-                &self.blur_temp_view,
-                &self.blurred_view,
-                "mq_blur_v1",
-            ),
-            (
-                &self.blur_u_h2,
-                &self.blurred_view,
-                &self.blur_temp_view,
-                "mq_blur_h2",
-            ),
-            (
-                &self.blur_u_v2,
-                &self.blur_temp_view,
-                &self.blurred_view,
-                "mq_blur_v2",
-            ),
-        ];
+        let present_u = BgUniforms {
+            res_time_dpr: [target_w as f32, target_h as f32, stage.time_sec, safe_dpr],
+            img_kind: [
+                self.custom_img_size[0] as f32,
+                self.custom_img_size[1] as f32,
+                stage.kind as f32,
+                stage.window_alpha.clamp(0.0, 1.0),
+            ],
+            dim_rgb_alpha: [
+                stage.dim_rgb[0],
+                stage.dim_rgb[1],
+                stage.dim_rgb[2],
+                stage.dim_alpha.clamp(0.0, 1.0),
+            ],
+            src_texel_extra: [0.0; 4],
+        };
+        queue.write_buffer(&self.bg_present_u_buf, 0, bytemuck::bytes_of(&present_u));
 
-        for (ubuf, src_view, dst_view, label) in passes {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.blur_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ubuf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
+        let time_changed =
+            self.loaded_bg_time.is_nan() || (stage.time_sec - self.loaded_bg_time).abs() > 1e-4;
+        let need_regen = self.bg_dirty
+            || self.loaded_bg_kind != stage.kind
+            || (self.loaded_bg_dpr - safe_dpr).abs() > 1e-3
+            || (stage.kind != 12 && time_changed);
+
+        if !need_regen {
+            return;
+        }
+
+        queue.write_buffer(&self.bg_gen_u_buf, 0, bytemuck::bytes_of(&present_u));
+        {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
+                label: Some("mq_glass_bg_gen_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: dst_view,
+                    view: &self.mip_views[0],
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1399,33 +1793,159 @@ impl LiquidGlassGpuResources {
                 occlusion_query_set: None,
             });
             rpass.set_viewport(0.0, 0.0, target_w as f32, target_h as f32, 0.0, 1.0);
-            rpass.set_pipeline(&self.blur_pipeline);
-            rpass.set_bind_group(0, &bg, &[]);
+            rpass.set_pipeline(&self.bg_gen_pipeline);
+            rpass.set_bind_group(0, &self.bg_gen_bind_group, &[]);
             rpass.draw(0..6, 0..1);
         }
 
-        if rebuild_bg {
-            self.glass_bind_group = Self::build_glass_bind_group(
-                device,
-                &self.glass_bind_group_layout,
-                &self.glass_uniform_buffer,
-                &self.sharp_view,
-                &self.blurred_view,
-                &self.sampler,
-            );
+        for k in 1..self.bg_mip_count {
+            let ki = k as usize;
+            let src_w = (target_w >> (k - 1)).max(1);
+            let src_h = (target_h >> (k - 1)).max(1);
+            let dst_w = (target_w >> k).max(1);
+            let dst_h = (target_h >> k).max(1);
+            let (Some(u_buf), Some(bg)) = (
+                self.downsample_u_bufs.get(ki - 1),
+                self.downsample_bind_groups.get(ki - 1),
+            ) else {
+                break;
+            };
+            let ds_u = BgUniforms {
+                res_time_dpr: [dst_w as f32, dst_h as f32, stage.time_sec, safe_dpr],
+                img_kind: [0.0; 4],
+                dim_rgb_alpha: [0.0; 4],
+                src_texel_extra: [1.0 / (src_w as f32), 1.0 / (src_h as f32), 0.0, 0.0],
+            };
+            queue.write_buffer(u_buf, 0, bytemuck::bytes_of(&ds_u));
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(&format!("mq_glass_ds_pass_{k}")),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.mip_views[ki],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_viewport(0.0, 0.0, dst_w as f32, dst_h as f32, 0.0, 1.0);
+            rpass.set_pipeline(&self.downsample_pipeline);
+            rpass.set_bind_group(0, bg, &[]);
+            rpass.draw(0..6, 0..1);
         }
+
+        self.loaded_bg_kind = stage.kind;
+        self.loaded_bg_time = stage.time_sec;
+        self.loaded_bg_dpr = safe_dpr;
+        self.bg_dirty = false;
     }
 
-    /// Returns the compiled Liquid Glass render pipeline.
+    /// Returns the compiled backdrop present pipeline.
+    #[inline]
+    pub fn bg_present_pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.bg_present_pipeline
+    }
+
+    /// Returns the bind group referencing mip 0 of the stage backdrop for presenting.
+    #[inline]
+    pub fn bg_present_bind_group(&self) -> &wgpu::BindGroup {
+        &self.bg_present_bind_group
+    }
+
+    /// Returns the compiled Liquid Glass element render pipeline.
     #[inline]
     pub fn glass_pipeline(&self) -> &wgpu::RenderPipeline {
         &self.glass_pipeline
     }
 
-    /// Returns the bind group holding dynamic panel uniforms + sharp/blurred GPU textures.
+    /// Returns the bind group holding dynamic element uniforms, `SceneData`, and mipmapped backdrop.
     #[inline]
     pub fn glass_bind_group(&self) -> &wgpu::BindGroup {
         &self.glass_bind_group
+    }
+}
+
+struct GlassStageBackgroundCallback {
+    stage: Arc<ActiveGlassStage>,
+    pixels_per_point: f32,
+}
+
+impl egui_wgpu::CallbackTrait for GlassStageBackgroundCallback {
+    fn prepare(
+        &self,
+        device: &egui_wgpu::wgpu::Device,
+        queue: &egui_wgpu::wgpu::Queue,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        egui_encoder: &mut egui_wgpu::wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<egui_wgpu::wgpu::CommandBuffer> {
+        if screen_descriptor.size_in_pixels[0] == 0 || screen_descriptor.size_in_pixels[1] == 0 {
+            return Vec::new();
+        }
+        let Some(resources) = callback_resources.get_mut::<LiquidGlassGpuResources>() else {
+            return Vec::new();
+        };
+        resources.begin_frame_if_needed(self.stage.generation);
+        let dpr = if screen_descriptor.pixels_per_point.is_finite()
+            && screen_descriptor.pixels_per_point > 0.0
+        {
+            screen_descriptor.pixels_per_point
+        } else {
+            self.pixels_per_point
+        };
+        resources.sync_stage_backdrop(
+            device,
+            queue,
+            egui_encoder,
+            &self.stage,
+            screen_descriptor.size_in_pixels,
+            dpr,
+        );
+        Vec::new()
+    }
+
+    fn finish_prepare(
+        &self,
+        device: &egui_wgpu::wgpu::Device,
+        queue: &egui_wgpu::wgpu::Queue,
+        _egui_encoder: &mut egui_wgpu::wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<egui_wgpu::wgpu::CommandBuffer> {
+        if let Some(resources) = callback_resources.get_mut::<LiquidGlassGpuResources>() {
+            resources.flush_frame_buffers(device, queue);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        info: egui::PaintCallbackInfo,
+        render_pass: &mut egui_wgpu::wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        let Some(resources) = callback_resources.get::<LiquidGlassGpuResources>() else {
+            return;
+        };
+        let Some([sx, sy, sw, sh]) =
+            clamp_scissor_rect_px(info.clip_rect, info.pixels_per_point, info.screen_size_px)
+        else {
+            return;
+        };
+        render_pass.set_viewport(
+            0.0,
+            0.0,
+            info.screen_size_px[0] as f32,
+            info.screen_size_px[1] as f32,
+            0.0,
+            1.0,
+        );
+        render_pass.set_scissor_rect(sx, sy, sw, sh);
+        render_pass.set_pipeline(resources.bg_present_pipeline());
+        render_pass.set_bind_group(0, resources.bg_present_bind_group(), &[]);
+        render_pass.draw(0..6, 0..1);
     }
 }
 
@@ -1857,14 +2377,117 @@ fn draw_aspect_fill_wallpaper(
     uv
 }
 
+fn paint_procedural_glass_fallback(
+    painter: &Painter,
+    rect: Rect,
+    backdrop: LiquidGlassBackdrop,
+    dim_rgb: Color32,
+    dim_alpha: f32,
+    window_alpha: f32,
+) {
+    let (c_tl, c_tr, c_bl, c_br) = match backdrop {
+        LiquidGlassBackdrop::Silk => (
+            Color32::from_rgb(0x0B, 0x3B, 0x16),
+            Color32::from_rgb(0x26, 0x8F, 0x36),
+            Color32::from_rgb(0x06, 0x22, 0x0B),
+            Color32::from_rgb(0x14, 0x5C, 0x22),
+        ),
+        LiquidGlassBackdrop::Gold => (
+            Color32::from_rgb(0x3D, 0x1A, 0x04),
+            Color32::from_rgb(0xDC, 0x7A, 0x14),
+            Color32::from_rgb(0x26, 0x10, 0x02),
+            Color32::from_rgb(0xB8, 0x62, 0x0C),
+        ),
+        LiquidGlassBackdrop::Bokeh => (
+            Color32::from_rgb(0x14, 0x0B, 0x08),
+            Color32::from_rgb(0x88, 0x38, 0x16),
+            Color32::from_rgb(0x0D, 0x08, 0x06),
+            Color32::from_rgb(0x5A, 0x2C, 0x14),
+        ),
+        LiquidGlassBackdrop::Ember => (
+            Color32::from_rgb(0x2B, 0x09, 0x04),
+            Color32::from_rgb(0xD6, 0x45, 0x10),
+            Color32::from_rgb(0x1A, 0x06, 0x02),
+            Color32::from_rgb(0x9E, 0x2E, 0x0A),
+        ),
+        LiquidGlassBackdrop::Blue => (
+            Color32::from_rgb(0x04, 0x0D, 0x3D),
+            Color32::from_rgb(0x18, 0x56, 0xE6),
+            Color32::from_rgb(0x03, 0x08, 0x26),
+            Color32::from_rgb(0x10, 0x3E, 0xB8),
+        ),
+        LiquidGlassBackdrop::Pool => (
+            Color32::from_rgb(0x08, 0x7A, 0x94),
+            Color32::from_rgb(0x14, 0x9C, 0xB6),
+            Color32::from_rgb(0x05, 0x4A, 0x66),
+            Color32::from_rgb(0x0B, 0x6E, 0x8A),
+        ),
+        LiquidGlassBackdrop::City => (
+            Color32::from_rgb(0x0C, 0x12, 0x2A),
+            Color32::from_rgb(0x14, 0x1C, 0x38),
+            Color32::from_rgb(0x05, 0x08, 0x14),
+            Color32::from_rgb(0x22, 0x16, 0x24),
+        ),
+        LiquidGlassBackdrop::Map => (
+            Color32::from_rgb(0xEC, 0xE8, 0xDB),
+            Color32::from_rgb(0xD8, 0xE8, 0xCC),
+            Color32::from_rgb(0xE0, 0xEA, 0xF2),
+            Color32::from_rgb(0xE8, 0xE2, 0xD2),
+        ),
+        LiquidGlassBackdrop::Sunset => (
+            Color32::from_rgb(0x22, 0x1B, 0x3A),
+            Color32::from_rgb(0xE0, 0x72, 0x30),
+            Color32::from_rgb(0x0C, 0x14, 0x28),
+            Color32::from_rgb(0x6E, 0x38, 0x2A),
+        ),
+        LiquidGlassBackdrop::Grid => (
+            Color32::from_rgb(0xE6, 0xE2, 0xD8),
+            Color32::from_rgb(0x24, 0x22, 0x20),
+            Color32::from_rgb(0x1E, 0x1C, 0x1A),
+            Color32::from_rgb(0xE2, 0x5C, 0x24),
+        ),
+        LiquidGlassBackdrop::Transparent => return,
+    };
+    let a = (window_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let apply = |c: Color32| {
+        let blended = blend_color(c, dim_rgb, dim_alpha.clamp(0.0, 1.0));
+        Color32::from_rgba_unmultiplied(blended.r(), blended.g(), blended.b(), a)
+    };
+    let mut mesh = Mesh::default();
+    mesh.vertices.push(Vertex {
+        pos: rect.left_top(),
+        uv: Pos2::ZERO,
+        color: apply(c_tl),
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_top(),
+        uv: Pos2::ZERO,
+        color: apply(c_tr),
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.left_bottom(),
+        uv: Pos2::ZERO,
+        color: apply(c_bl),
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_bottom(),
+        uv: Pos2::ZERO,
+        color: apply(c_br),
+    });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(mesh);
+}
+
 /// Paints the configured launcher backdrop (`Procedural`, `Solid`, or `CustomImage`) inside `rect`.
 ///
 /// Under [`ThemePreset::LiquidGlass`]:
-/// - `Procedural`: leaves the window framebuffer genuinely transparent (`clear_color = [0, 0, 0, 0]`)
-///   so the OS compositor blur & real desktop wallpaper shine directly through with zero fake wallpaper.
-/// - `Solid`: paints only a subtle translucent atmospheric glass tint (never an opaque wallpaper).
-/// - `CustomImage`: loads and refracts ONLY an explicitly configured `cfg.backdrop_path`; if unset or
-///   unreadable, stays cleanly transparent.
+/// - `Procedural`: renders one of the 10 optical procedural stages (`Silk..Grid`) on `wgpu`
+///   (or a smooth tinted fallback mesh on OpenGL/`glow`), or stays genuinely compositor-transparent
+///   when `cfg.liquid_glass.backdrop == LiquidGlassBackdrop::Transparent`.
+/// - `Solid`: paints only a subtle translucent atmospheric veil (no stage backdrop).
+/// - `CustomImage`: renders and refracts an explicitly configured `cfg.backdrop_path` through the
+///   stage mipmap pipeline (`kind = 12`); if unset or unreadable, stays cleanly transparent.
 pub fn paint_launcher_background(
     ctx: &Context,
     painter: &Painter,
@@ -1877,13 +2500,20 @@ pub fn paint_launcher_background(
     }
     let style = ThemeStyleParams::from_config(cfg);
     let generation = ctx.cumulative_pass_nr();
+    let use_wgpu = is_wgpu_glass_available(ctx);
+    let dim = crate::state::safe_clamp_f32(cfg.backdrop_dim, 0.0, 0.92);
+    let dim_rgb = [
+        tokens.bg_app.r() as f32 / 255.0,
+        tokens.bg_app.g() as f32 / 255.0,
+        tokens.bg_app.b() as f32 / 255.0,
+    ];
     let mut active_glass_tex: Option<ActiveBackdropTexture> = None;
     let mut active_gpu: Option<ActiveGpuBackdrop> = None;
+    let mut active_stage: Option<ActiveGlassStage> = None;
 
     match cfg.background_style {
         BackgroundStyle::Solid => {
             if cfg.preset == ThemePreset::LiquidGlass {
-                // Keep window genuinely translucent over the compositor desktop; never paint an opaque wall.
                 let win_norm = crate::state::safe_clamp_f32(cfg.window_opacity, 0.0, 1.0);
                 let tint_alpha = if win_norm <= 0.02 {
                     0.0
@@ -1903,9 +2533,56 @@ pub fn paint_launcher_background(
         }
         BackgroundStyle::Procedural => match cfg.preset {
             ThemePreset::LiquidGlass => {
-                // True transparent compositor Liquid Glass: no wallpaper photo, no opaque fill,
-                // no fake ambient mesh. Cards, sidebar, HUD, and controls float as frosted glass
-                // directly over the transparent window framebuffer.
+                if cfg.liquid_glass.backdrop != LiquidGlassBackdrop::Transparent {
+                    let animate = cfg.liquid_glass.animate_backdrop
+                        && !crate::animation::animations_disabled(ctx);
+                    let time_sec = if animate {
+                        ctx.input(|i| i.time) as f32
+                    } else {
+                        0.0
+                    };
+                    if animate && ctx.input(|i| i.focused) {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                    let is_bright = cfg.liquid_glass.backdrop.is_bright();
+                    let effective_dim = if is_bright { dim.max(0.55) } else { dim };
+                    let stage = ActiveGlassStage {
+                        has_backdrop: true,
+                        kind: cfg.liquid_glass.backdrop.shader_kind(),
+                        time_sec,
+                        custom_img: None,
+                        dim_rgb,
+                        dim_alpha: effective_dim,
+                        window_alpha: style.window_alpha,
+                        is_bright,
+                        glass_cfg: cfg.liquid_glass,
+                        generation,
+                    };
+                    if use_wgpu {
+                        let ppp = ctx.pixels_per_point();
+                        painter.add(Shape::Callback(egui_wgpu::Callback::new_paint_callback(
+                            rect,
+                            GlassStageBackgroundCallback {
+                                stage: Arc::new(stage.clone()),
+                                pixels_per_point: if ppp.is_finite() && ppp > 0.0 {
+                                    ppp
+                                } else {
+                                    1.0
+                                },
+                            },
+                        )));
+                    } else {
+                        paint_procedural_glass_fallback(
+                            painter,
+                            rect,
+                            cfg.liquid_glass.backdrop,
+                            tokens.bg_app,
+                            dim,
+                            style.window_alpha,
+                        );
+                    }
+                    active_stage = Some(stage);
+                }
             }
             ThemePreset::Translucent => {
                 paint_translucent_clean_backdrop(painter, rect, &style, tokens);
@@ -1921,26 +2598,29 @@ pub fn paint_launcher_background(
                 .as_deref()
                 .and_then(|p| resolve_backdrop_texture(ctx, p));
             if let Some(resolved) = resolved {
-                painter.rect_filled(rect, CornerRadius::ZERO, style.window_fill(tokens));
-                let uv = draw_aspect_fill_wallpaper(
-                    painter,
-                    rect,
-                    &resolved.sharp_tex,
-                    resolved.size,
-                    style.window_alpha,
-                );
-
-                let dim = crate::state::safe_clamp_f32(cfg.backdrop_dim, 0.0, 0.92);
-                if dim > 0.01 {
-                    let scrim = Color32::from_rgba_unmultiplied(
-                        tokens.bg_app.r(),
-                        tokens.bg_app.g(),
-                        tokens.bg_app.b(),
-                        (dim * 255.0).round() as u8,
-                    );
-                    painter.rect_filled(rect, CornerRadius::ZERO, scrim);
-                }
                 if cfg.preset == ThemePreset::LiquidGlass {
+                    let uv = if use_wgpu {
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                    } else {
+                        painter.rect_filled(rect, CornerRadius::ZERO, style.window_fill(tokens));
+                        let uv = draw_aspect_fill_wallpaper(
+                            painter,
+                            rect,
+                            &resolved.sharp_tex,
+                            resolved.size,
+                            style.window_alpha,
+                        );
+                        if dim > 0.01 {
+                            let scrim = Color32::from_rgba_unmultiplied(
+                                tokens.bg_app.r(),
+                                tokens.bg_app.g(),
+                                tokens.bg_app.b(),
+                                (dim * 255.0).round() as u8,
+                            );
+                            painter.rect_filled(rect, CornerRadius::ZERO, scrim);
+                        }
+                        uv
+                    };
                     if let Some(blur_tex) = resolved.blurred_tex {
                         active_glass_tex = Some(ActiveBackdropTexture {
                             tex_id: blur_tex.id(),
@@ -1949,6 +2629,33 @@ pub fn paint_launcher_background(
                         });
                     }
                     if let Some(gpu_source) = resolved.gpu_source {
+                        let stage = ActiveGlassStage {
+                            has_backdrop: true,
+                            kind: 12,
+                            time_sec: 0.0,
+                            custom_img: Some(gpu_source.clone()),
+                            dim_rgb,
+                            dim_alpha: dim,
+                            window_alpha: style.window_alpha,
+                            is_bright: false,
+                            glass_cfg: cfg.liquid_glass,
+                            generation,
+                        };
+                        if use_wgpu {
+                            let ppp = ctx.pixels_per_point();
+                            painter.add(Shape::Callback(egui_wgpu::Callback::new_paint_callback(
+                                rect,
+                                GlassStageBackgroundCallback {
+                                    stage: Arc::new(stage.clone()),
+                                    pixels_per_point: if ppp.is_finite() && ppp > 0.0 {
+                                        ppp
+                                    } else {
+                                        1.0
+                                    },
+                                },
+                            )));
+                        }
+                        active_stage = Some(stage);
                         active_gpu = Some(ActiveGpuBackdrop {
                             source: gpu_source,
                             screen_rect: rect,
@@ -1956,6 +2663,24 @@ pub fn paint_launcher_background(
                             backdrop_dim: dim,
                             generation,
                         });
+                    }
+                } else {
+                    painter.rect_filled(rect, CornerRadius::ZERO, style.window_fill(tokens));
+                    let _ = draw_aspect_fill_wallpaper(
+                        painter,
+                        rect,
+                        &resolved.sharp_tex,
+                        resolved.size,
+                        style.window_alpha,
+                    );
+                    if dim > 0.01 {
+                        let scrim = Color32::from_rgba_unmultiplied(
+                            tokens.bg_app.r(),
+                            tokens.bg_app.g(),
+                            tokens.bg_app.b(),
+                            (dim * 255.0).round() as u8,
+                        );
+                        painter.rect_filled(rect, CornerRadius::ZERO, scrim);
                     }
                 }
             } else {
@@ -1977,6 +2702,7 @@ pub fn paint_launcher_background(
 
     store_active_backdrop_texture(ctx, active_glass_tex);
     store_active_gpu_backdrop(ctx, active_gpu);
+    store_active_glass_stage(ctx, active_stage);
 }
 
 // Aliases for legacy call sites
@@ -2081,9 +2807,15 @@ mod tests {
     }
 
     #[test]
-    fn liquid_glass_procedural_and_solid_never_load_wallpaper_fallback() {
-        assert_eq!(std::mem::size_of::<LiquidGlassUniforms>(), 128);
-        assert_eq!(std::mem::size_of::<LiquidGlassUniforms>() % 16, 0);
+    fn liquid_glass_stage_and_uniform_layout_contract() {
+        assert_eq!(std::mem::size_of::<GlassElementUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<GlassElementUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ScenePanel>(), 48);
+        assert_eq!(std::mem::size_of::<SceneFill>(), 32);
+        assert_eq!(std::mem::size_of::<SceneData>(), 2368);
+        assert_eq!(std::mem::size_of::<SceneData>() % 16, 0);
+        assert_eq!(std::mem::size_of::<BgUniforms>(), 64);
+        assert!(std::mem::size_of::<SceneData>() < 16 * 1024);
 
         let ctx = Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
@@ -2092,29 +2824,50 @@ mod tests {
             ..Default::default()
         };
 
-        // Procedural Liquid Glass must emit ZERO backdrop shapes and ZERO wallpaper textures.
-        let mut cfg_proc = ThemeConfig::preset_liquid_glass();
-        cfg_proc.background_style = BackgroundStyle::Procedural;
-        cfg_proc.backdrop_path = None;
-        let tokens = Tokens::from_config(&cfg_proc);
-        let out_proc = ctx.run(input.clone(), |ctx| {
+        // Procedural Liquid Glass with Transparent backdrop must emit ZERO shapes and NO stage.
+        let mut cfg_trans = ThemeConfig::preset_liquid_glass();
+        cfg_trans.background_style = BackgroundStyle::Procedural;
+        cfg_trans.liquid_glass.backdrop = LiquidGlassBackdrop::Transparent;
+        cfg_trans.backdrop_path = None;
+        let tokens = Tokens::from_config(&cfg_trans);
+        let out_trans = ctx.run(input.clone(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            paint_launcher_background(ctx, &painter, rect, &cfg_proc, &tokens);
+            paint_launcher_background(ctx, &painter, rect, &cfg_trans, &tokens);
         });
-        assert!(
-            active_gpu_backdrop(&ctx).is_none(),
-            "LiquidGlass Procedural must not populate GPU wallpaper backdrop"
-        );
-        assert!(
-            crate::theme_styles::active_backdrop_texture(&ctx).is_none(),
-            "LiquidGlass Procedural must not populate CPU wallpaper texture"
-        );
-        assert!(
-            out_proc.shapes.is_empty(),
-            "LiquidGlass Procedural must leave window canvas genuinely transparent"
-        );
+        assert!(active_gpu_backdrop(&ctx).is_none());
+        assert!(active_glass_stage(&ctx).is_none());
+        assert!(crate::theme_styles::active_backdrop_texture(&ctx).is_none());
+        assert!(out_trans.shapes.is_empty());
 
-        // Solid Liquid Glass also never loads wallpaper or paints opaque fill.
+        // Procedural Silk without wgpu emits gradient fallback mesh and activates stage kind 0.
+        let mut cfg_silk = ThemeConfig::preset_liquid_glass();
+        cfg_silk.background_style = BackgroundStyle::Procedural;
+        cfg_silk.liquid_glass.backdrop = LiquidGlassBackdrop::Silk;
+        cfg_silk.liquid_glass.animate_backdrop = false;
+        let out_silk_gl = ctx.run(input.clone(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_launcher_background(ctx, &painter, rect, &cfg_silk, &tokens);
+        });
+        assert!(active_glass_stage(&ctx).is_some_and(|s| s.has_backdrop && s.kind == 0));
+        assert!(!out_silk_gl.shapes.is_empty());
+        assert!(out_silk_gl
+            .shapes
+            .iter()
+            .all(|cs| !matches!(cs.shape, Shape::Callback(_))));
+
+        // Procedural Silk WITH wgpu emits GlassStageBackgroundCallback (Shape::Callback).
+        mark_wgpu_glass_available_for_test(&ctx);
+        let out_silk_wgpu = ctx.run(input.clone(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_launcher_background(ctx, &painter, rect, &cfg_silk, &tokens);
+        });
+        assert!(active_glass_stage(&ctx).is_some_and(|s| s.has_backdrop && s.kind == 0));
+        assert!(out_silk_wgpu
+            .shapes
+            .iter()
+            .any(|cs| matches!(cs.shape, Shape::Callback(_))));
+
+        // Solid Liquid Glass never activates stage backdrop or loads wallpaper.
         let mut cfg_solid = ThemeConfig::preset_liquid_glass();
         cfg_solid.background_style = BackgroundStyle::Solid;
         let _ = ctx.run(input.clone(), |ctx| {
@@ -2122,9 +2875,9 @@ mod tests {
             paint_launcher_background(ctx, &painter, rect, &cfg_solid, &tokens);
         });
         assert!(active_gpu_backdrop(&ctx).is_none());
-        assert!(crate::theme_styles::active_backdrop_texture(&ctx).is_none());
+        assert!(active_glass_stage(&ctx).is_none());
 
-        // CustomImage without backdrop_path stays transparent (no serpantinum fallback).
+        // CustomImage without backdrop_path stays transparent.
         let mut cfg_custom_empty = ThemeConfig::preset_liquid_glass();
         cfg_custom_empty.background_style = BackgroundStyle::CustomImage;
         cfg_custom_empty.backdrop_path = None;
@@ -2133,9 +2886,10 @@ mod tests {
             paint_launcher_background(ctx, &painter, rect, &cfg_custom_empty, &tokens);
         });
         assert!(active_gpu_backdrop(&ctx).is_none());
+        assert!(active_glass_stage(&ctx).is_none());
         assert!(out_empty.shapes.is_empty());
 
-        // CustomImage WITH an explicit valid image DOES load backdrop for refraction.
+        // CustomImage WITH an explicit valid image activates stage kind 12 and GPU backdrop.
         let tmp = tempfile::tempdir().expect("tempdir");
         let img_path = tmp.path().join("custom_bg.png");
         let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 80, 120, 255]));
@@ -2145,13 +2899,15 @@ mod tests {
         let mut cfg_custom = ThemeConfig::preset_liquid_glass();
         cfg_custom.background_style = BackgroundStyle::CustomImage;
         cfg_custom.backdrop_path = Some(img_path.to_string_lossy().into_owned());
-        let _ = ctx.run(input, |ctx| {
+        let out_custom = ctx.run(input, |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             paint_launcher_background(ctx, &painter, rect, &cfg_custom, &tokens);
         });
-        assert!(
-            active_gpu_backdrop(&ctx).is_some(),
-            "explicit CustomImage must populate GPU backdrop for refraction"
-        );
+        assert!(active_gpu_backdrop(&ctx).is_some());
+        assert!(active_glass_stage(&ctx).is_some_and(|s| s.has_backdrop && s.kind == 12));
+        assert!(out_custom
+            .shapes
+            .iter()
+            .any(|cs| matches!(cs.shape, Shape::Callback(_))));
     }
 }

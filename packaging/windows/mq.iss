@@ -21,7 +21,7 @@
     #expr FileClose(CargoFile)
   #endif
   #if MyAppVersion == ""
-    #expr MyAppVersion = "2.8.6"
+    #expr MyAppVersion = "2.9.0"
   #endif
 #endif
 

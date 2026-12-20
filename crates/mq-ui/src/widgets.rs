@@ -506,13 +506,17 @@ fn render_styled_button(
         );
         let hover_t = anim.hover_t;
         let visual_rect = anim.transform_rect(rect);
-        let fill = blend_color(bg_idle, bg_hover, (hover_t + 0.25 * anim.press_t).min(1.0));
-        let fill = Color32::from_rgba_unmultiplied(
-            fill.r(),
-            fill.g(),
-            fill.b(),
-            bg_idle.a().max(bg_hover.a()),
-        );
+        let fill = if style.refraction_border {
+            lerp_rgba(bg_idle, bg_hover, (hover_t + 0.25 * anim.press_t).min(1.0))
+        } else {
+            let fill = blend_color(bg_idle, bg_hover, (hover_t + 0.25 * anim.press_t).min(1.0));
+            Color32::from_rgba_unmultiplied(
+                fill.r(),
+                fill.g(),
+                fill.b(),
+                bg_idle.a().max(bg_hover.a()),
+            )
+        };
         let stroke_col = lerp_rgba(
             border_idle,
             border_hover,
@@ -588,10 +592,19 @@ fn render_styled_button(
 pub fn primary_emerald_button(ui: &mut Ui, icon: Option<VectorIcon>, label: &str) -> Response {
     let tokens = Tokens::active(ui.ctx());
     let style = ThemeStyleParams::active(ui.ctx());
-    let bg = style.primary_button_fill(&tokens, 0.0);
-    let bg_hover = style.primary_button_fill(&tokens, 1.0);
-    let contrast_ref = blend_color(tokens.bg_surface, tokens.accent, 0.22);
-    let fg_color = crate::components::button::contrast_fg_for_bg(tokens.text, contrast_ref);
+    let (bg, bg_hover, fg_color) = if style.refraction_border {
+        let bg = crate::theme_styles::with_alpha(tokens.accent, 0.46);
+        let bg_hover = crate::theme_styles::with_alpha(tokens.accent_hover, 0.56);
+        let approx_over_dark = blend_color(tokens.bg_app, tokens.accent, 0.46);
+        let fg = crate::components::button::contrast_fg_for_bg(tokens.text, approx_over_dark);
+        (bg, bg_hover, fg)
+    } else {
+        let bg = style.primary_button_fill(&tokens, 0.0);
+        let bg_hover = style.primary_button_fill(&tokens, 1.0);
+        let contrast_ref = blend_color(tokens.bg_surface, tokens.accent, 0.22);
+        let fg = crate::components::button::contrast_fg_for_bg(tokens.text, contrast_ref);
+        (bg, bg_hover, fg)
+    };
     render_styled_button(
         ui,
         icon,
@@ -645,7 +658,14 @@ pub fn accent_button(
     label: &str,
     accent_color: Color32,
 ) -> Response {
-    let fg = crate::components::button::contrast_fg_for_bg(Color32::WHITE, accent_color);
+    let style = ThemeStyleParams::active(ui.ctx());
+    let tokens = Tokens::active(ui.ctx());
+    let fg = if style.refraction_border {
+        let approx_over_dark = blend_color(tokens.bg_app, accent_color, 0.46);
+        crate::components::button::contrast_fg_for_bg(tokens.text, approx_over_dark)
+    } else {
+        crate::components::button::contrast_fg_for_bg(Color32::WHITE, accent_color)
+    };
     let font_id = FontId::proportional(13.5);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font_id, fg);
     let icon_w = if icon.is_some() { 16.0 + 8.0 } else { 0.0 };
@@ -659,14 +679,15 @@ pub fn accent_button(
     let t = anim.hover_t;
 
     if ui.is_rect_visible(rect) {
-        let style = ThemeStyleParams::active(ui.ctx());
-        let tokens = Tokens::active(ui.ctx());
         let painter = ui.painter();
         let visual_rect = anim.transform_rect(rect);
         let btn_radius = style.control_corner_radius(visual_rect.height(), RADIUS_BUTTON);
         let bg_fill = blend_color(accent_color, fg, 0.12 * t);
         let border_stroke = Stroke::new(1.0_f32, blend_color(accent_color, fg, 0.25 + 0.2 * t));
         if style.refraction_border {
+            let tint_rgb = blend_color(accent_color, Color32::WHITE, 0.10 * t);
+            let tint_alpha = (0.46 + 0.10 * t + 0.08 * anim.press_t).clamp(0.42, 0.68);
+            let glass_fill = crate::theme_styles::with_alpha(tint_rgb, tint_alpha);
             crate::theme_styles::paint_tinted_glass_pill(
                 ui.ctx(),
                 painter,
@@ -674,7 +695,7 @@ pub fn accent_button(
                 btn_radius,
                 &style,
                 &tokens,
-                bg_fill,
+                glass_fill,
                 t,
             );
         } else {
@@ -724,6 +745,10 @@ pub fn accent_button(
 /// Animated smooth toggle switch with sliding knob.
 pub fn smooth_toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let tokens = Tokens::active(ui.ctx());
+    let style = ThemeStyleParams::active(ui.ctx());
+    if style.refraction_border {
+        return crate::components::toggle_switch(ui, &tokens, on);
+    }
     let desired_size = Vec2::new(40.0, 24.0);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
     let pill_rect = Rect::from_center_size(rect.center(), Vec2::new(40.0, 22.0));

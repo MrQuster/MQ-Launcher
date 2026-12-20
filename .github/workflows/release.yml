@@ -266,13 +266,13 @@ jobs:
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         with:
           tag_name: ${{ github.ref_name }}
-          name: "MQ Launcher ${{ github.ref_name }} (Solid Edition)"
+          name: "MQ Launcher ${{ github.ref_name }}"
           files: release-assets/*
           draft: false
           prerelease: ${{ steps.prerelease_check.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           body: |
-            ## 🚀 MQ Launcher ${{ github.ref_name }} — Solid Edition
+            ## 🚀 MQ Launcher ${{ github.ref_name }}
             
             High-Performance Multi-Threaded Minecraft Launcher with full parity for Windows 10/11 & Linux.
             

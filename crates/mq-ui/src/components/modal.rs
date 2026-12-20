@@ -27,12 +27,24 @@ pub fn render_modal_container<R>(
     );
 
     let style = crate::theme_styles::ThemeStyleParams::active(ctx);
-    let modal_r = style.modal_corner_radius(RADIUS_CARD);
-    let frame = Frame::new()
-        .fill(style.modal_fill(tokens))
-        .stroke(Stroke::new(1.0_f32, tokens.border_strong))
-        .corner_radius(modal_r)
-        .inner_margin(Margin::same(20));
+    let modal_r = if style.refraction_border {
+        egui::CornerRadius::same(24)
+    } else {
+        style.modal_corner_radius(RADIUS_CARD)
+    };
+    let frame = if style.refraction_border {
+        Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(modal_r)
+            .inner_margin(Margin::same(20))
+    } else {
+        Frame::new()
+            .fill(style.modal_fill(tokens))
+            .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+            .corner_radius(modal_r)
+            .inner_margin(Margin::same(20))
+    };
 
     let area_id = modal_id.with("window");
     let area = egui::Area::new(area_id)
@@ -58,24 +70,74 @@ pub fn render_modal_container<R>(
 
     let area_resp = area.show(ctx, |ui| {
         ui.set_width(modal_width);
-        let resp = crate::theme_styles::show_themed_card(
-            ui,
-            frame,
-            modal_r,
-            egui::Id::new("mq_modal_glass_card"),
-            &style,
-            tokens,
-            |ui| {
-                ui.label(
-                    egui::RichText::new(title)
-                        .size(17.0)
-                        .strong()
-                        .color(tokens.text),
-                );
-                ui.add_space(16.0);
-                add_contents(ui)
-            },
-        );
+        let resp = if style.refraction_border {
+            let modal_layer_id = ui.layer_id();
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let mut prepared = frame.begin(ui);
+            crate::theme_styles::push_glass_panel_scope(prepared.content_ui.ctx());
+            prepared.content_ui.label(
+                egui::RichText::new(title)
+                    .size(17.0)
+                    .strong()
+                    .color(tokens.text),
+            );
+            prepared.content_ui.add_space(16.0);
+            let inner = add_contents(&mut prepared.content_ui);
+            crate::theme_styles::pop_glass_panel_scope(prepared.content_ui.ctx());
+            let frame_resp = prepared.end(ui);
+
+            let panel_start = ui
+                .ctx()
+                .graphics(|g| g.get(modal_layer_id).map_or(0, |l| l.next_idx().0));
+            crate::theme_styles::paint_glass_panel_ex(
+                ui.ctx(),
+                ui.painter(),
+                frame_resp.rect,
+                modal_r,
+                &style,
+                Color32::from_rgba_unmultiplied(12, 14, 24, 117),
+                32.0,
+                26.0,
+                2.0,
+                0.0,
+                true,
+            );
+            let panel_end = ui
+                .ctx()
+                .graphics(|g| g.get(modal_layer_id).map_or(0, |l| l.next_idx().0));
+            if panel_end > panel_start {
+                let mut bg_shapes = Vec::with_capacity(panel_end - panel_start);
+                ui.ctx().graphics_mut(|g| {
+                    let list = g.entry(modal_layer_id);
+                    for i in panel_start..panel_end {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |cs| {
+                            bg_shapes.push(std::mem::replace(&mut cs.shape, egui::Shape::Noop));
+                        });
+                    }
+                });
+                ui.painter().set(bg_slot, egui::Shape::Vec(bg_shapes));
+            }
+            egui::InnerResponse::new(inner, frame_resp)
+        } else {
+            crate::theme_styles::show_themed_card(
+                ui,
+                frame,
+                modal_r,
+                egui::Id::new("mq_modal_glass_card"),
+                &style,
+                tokens,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(17.0)
+                            .strong()
+                            .color(tokens.text),
+                    );
+                    ui.add_space(16.0);
+                    add_contents(ui)
+                },
+            )
+        };
         register_rect(
             ui,
             resp.response.id,

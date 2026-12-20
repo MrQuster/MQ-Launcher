@@ -75,15 +75,18 @@ pub fn segmented_switch<T: PartialEq + Clone>(
     let painter = ui.painter();
 
     if style.refraction_border {
-        crate::theme_styles::paint_glass_surface_overlay(
+        crate::theme_styles::paint_glass_panel_ex(
             ui.ctx(),
             painter,
             outer_rect,
             outer_radius,
             &style,
-            tokens,
-            0.18,
-            true,
+            egui::Color32::from_rgba_unmultiplied(12, 14, 20, 24),
+            28.0,
+            22.0,
+            0.0,
+            0.0,
+            false,
         );
     } else {
         painter.rect(
@@ -98,6 +101,18 @@ pub fn segmented_switch<T: PartialEq + Clone>(
     let active_pill_slot = painter.add(egui::Shape::Noop);
     let mut selected_seg_rect: Option<egui::Rect> = None;
 
+    let drag_key = main_resp.id.with("mq_segmented_drag_x");
+    let mut drag_x = if style.refraction_border {
+        ui.ctx()
+            .data(|d| d.get_temp::<Option<f32>>(drag_key))
+            .flatten()
+    } else {
+        None
+    };
+    let mut drag_ended = false;
+    let mut is_dragging = false;
+    let mut seg_rects = Vec::with_capacity(options.len());
+
     let mut current_x = outer_rect.left();
     for (i, opt) in options.iter().enumerate() {
         let seg_w = widths[i];
@@ -105,16 +120,43 @@ pub fn segmented_switch<T: PartialEq + Clone>(
             egui::pos2(current_x, outer_rect.top()),
             Vec2::new(seg_w, height),
         );
+        seg_rects.push(seg_rect);
         let is_selected = opt.value == *selected;
         let item_id = ui.make_persistent_id(format!("seg_{i}_{}", opt.label));
-        let item_resp = ui.interact(seg_rect, item_id, Sense::click());
+        let sense = if style.refraction_border {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let item_resp = ui.interact(seg_rect, item_id, sense);
 
-        if item_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if item_resp.clicked() {
-            *selected = opt.value.clone();
-            main_resp.mark_changed();
+        if style.refraction_border {
+            if item_resp.dragged() {
+                is_dragging = true;
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                if let Some(pos) = item_resp.interact_pointer_pos() {
+                    drag_x = Some(pos.x);
+                }
+            } else if item_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if item_resp.drag_stopped() {
+                drag_ended = true;
+                if let Some(pos) = item_resp.interact_pointer_pos() {
+                    drag_x = Some(pos.x);
+                }
+            } else if item_resp.clicked() {
+                *selected = opt.value.clone();
+                main_resp.mark_changed();
+            }
+        } else {
+            if item_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if item_resp.clicked() {
+                *selected = opt.value.clone();
+                main_resp.mark_changed();
+            }
         }
 
         if let Some(ref tt) = opt.tooltip {
@@ -138,15 +180,15 @@ pub fn segmented_switch<T: PartialEq + Clone>(
             selected_seg_rect = Some(seg_rect);
         } else if anim.hover_t > 0.02 {
             if style.refraction_border {
-                crate::theme_styles::paint_glass_surface_overlay(
-                    ui.ctx(),
-                    painter,
-                    seg_rect.shrink(2.0),
+                painter.rect_filled(
+                    seg_rect.shrink(3.0),
                     hover_radius,
-                    &style,
-                    tokens,
-                    0.55 * anim.hover_t,
-                    true,
+                    egui::Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (20.0 * anim.hover_t).round() as u8,
+                    ),
                 );
             } else {
                 painter.rect(
@@ -214,34 +256,84 @@ pub fn segmented_switch<T: PartialEq + Clone>(
         current_x += seg_w;
     }
 
+    if style.refraction_border {
+        if drag_ended {
+            if let Some(release_x) = drag_x.take() {
+                if let Some((best_idx, _)) =
+                    seg_rects.iter().enumerate().min_by(|(_, a), (_, b)| {
+                        (a.center().x - release_x)
+                            .abs()
+                            .total_cmp(&(b.center().x - release_x).abs())
+                    })
+                {
+                    if options[best_idx].value != *selected {
+                        *selected = options[best_idx].value.clone();
+                        main_resp.mark_changed();
+                    }
+                    selected_seg_rect = Some(seg_rects[best_idx]);
+                }
+            }
+            ui.ctx().data_mut(|d| d.remove::<Option<f32>>(drag_key));
+        } else if is_dragging {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_key, drag_x));
+        } else if drag_x.is_some() {
+            drag_x = None;
+            ui.ctx().data_mut(|d| d.remove::<Option<f32>>(drag_key));
+        }
+    }
+
     if let Some(target_seg) = selected_seg_rect {
-        let target_inner = if style.refraction_border {
-            target_seg.shrink(3.0)
-        } else {
-            target_seg.shrink(1.5)
-        };
-        let anim_rect = crate::animation::animate_spring_rect(
-            ui.ctx(),
-            ui.id().with("mq_segmented_pill"),
-            target_inner,
-            crate::animation::SpringConfig::rect(),
-        );
         if style.refraction_border {
-            let mut shapes = Vec::new();
-            crate::theme_styles::collect_tinted_glass_pill_shapes(
+            let mut target_inner = target_seg.shrink(3.0);
+            if let Some(dx) = drag_x {
+                let lens_w = target_inner.width();
+                let min_left = outer_rect.left() + 3.0;
+                let max_left = (outer_rect.right() - 3.0 - lens_w).max(min_left);
+                let left = (dx - lens_w * 0.5).clamp(min_left, max_left);
+                target_inner = egui::Rect::from_min_size(
+                    egui::pos2(left, target_inner.top()),
+                    target_inner.size(),
+                );
+            }
+            let (anim_rect, speed) = crate::animation::animate_spring_rect_with_velocity(
                 ui.ctx(),
-                anim_rect,
-                inner_radius,
+                main_resp.id.with("mq_segmented_pill"),
+                target_inner,
+                crate::animation::SpringConfig::liquid_glass_rect(),
+            );
+            let move_t = if is_dragging {
+                1.0
+            } else {
+                (speed / 450.0).clamp(0.0, 1.0)
+            };
+            let mag = 1.12 + 0.13 * move_t;
+            let lens_rect =
+                anim_rect.expand2(Vec2::new(anim_rect.width() * 0.045 * move_t, 3.0 * move_t));
+            let lens_radius = style.control_corner_radius(lens_rect.height(), inner_radius);
+            let tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+            let mut shapes = Vec::new();
+            crate::theme_styles::collect_glass_lens_shapes(
+                ui.ctx(),
+                lens_rect,
+                lens_radius,
                 &style,
-                tokens,
-                crate::theme::blend_color(tokens.bg_surface_hover, tokens.accent, 0.22),
-                0.75,
+                tint,
+                12.0,
+                14.0,
+                mag,
                 &mut shapes,
             );
             if !shapes.is_empty() {
                 ui.painter().set(active_pill_slot, egui::Shape::Vec(shapes));
             }
         } else {
+            let target_inner = target_seg.shrink(1.5);
+            let anim_rect = crate::animation::animate_spring_rect(
+                ui.ctx(),
+                ui.id().with("mq_segmented_pill"),
+                target_inner,
+                crate::animation::SpringConfig::rect(),
+            );
             let shape = egui::Shape::Rect(egui::epaint::RectShape::new(
                 anim_rect,
                 inner_radius,

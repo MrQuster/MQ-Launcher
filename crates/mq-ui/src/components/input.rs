@@ -55,15 +55,11 @@ impl<'a> SearchField<'a> {
         let pill_r = style.control_corner_radius(32.0, RADIUS_BUTTON);
 
         if style.refraction_border {
-            crate::theme_styles::paint_glass_surface_overlay(
+            crate::theme_styles::paint_glass_fill_pill(
                 ui.ctx(),
                 ui.painter(),
                 outer_rect,
-                pill_r,
-                &style,
-                tokens,
-                0.20,
-                true,
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 88),
             );
         } else {
             ui.painter().rect(

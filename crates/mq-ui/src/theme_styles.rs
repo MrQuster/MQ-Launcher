@@ -10,11 +10,11 @@ use egui::{
     Color32, Context, CornerRadius, Id, InnerResponse, Painter, Pos2, Rect, Shape, Stroke,
     StrokeKind, TextureId, Ui,
 };
-use mq_core::{ThemeConfig, ThemePreset};
+use mq_core::{LiquidGlassConfig, ThemeConfig, ThemePreset};
 
 use crate::theme::{
-    active_gpu_backdrop, blend_color, is_wgpu_glass_available, ActiveGpuBackdrop,
-    LiquidGlassGpuResources, LiquidGlassUniforms, Tokens,
+    active_glass_stage, blend_color, is_wgpu_glass_available, ActiveGlassStage,
+    GlassElementUniforms, LiquidGlassGpuResources, SceneFill, ScenePanel, Tokens,
 };
 
 /// Active blurred wallpaper texture info shared between background painting and glass overlays.
@@ -79,6 +79,10 @@ pub struct ThemeStyleParams {
     pub specular_radius_card: f32,
     pub specular_radius_button: f32,
     pub specular_intensity: f32,
+    /// Effective card corner radius in logical points (Liquid Glass uses `12..=32`, default `24`).
+    pub card_radius: f32,
+    /// Live optical parameters for the Liquid Glass shader pipeline.
+    pub liquid_glass: LiquidGlassConfig,
 }
 
 impl Default for ThemeStyleParams {
@@ -113,26 +117,26 @@ impl ThemeStyleParams {
             specular_radius_card: 0.0,
             specular_radius_button: 0.0,
             specular_intensity: 0.0,
+            card_radius: 8.0,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 
     /// Liquid Glass optical style:
-    /// true transparent compositor glass with frosted translucency, optical bevel refraction,
-    /// prismatic chromatic rim dispersion, directional + cursor-reactive specular highlights,
-    /// and 10px continuous corners (plus optional Snell's-law refraction when a custom wallpaper
-    /// image is explicitly configured).
+    /// real refracting panels, inward-magnifying lenses, 3D ray-traced thick glass slabs,
+    /// full-pill capsule controls, and `24px` continuous card corners.
     pub fn liquid_glass(cfg: &ThemeConfig) -> Self {
         let win_a = crate::state::safe_clamp_f32(cfg.window_opacity, 0.35, 1.0);
-        let card_a = crate::state::safe_clamp_f32(cfg.card_opacity, 0.18, 1.0);
+        let card_a = crate::state::safe_clamp_f32(cfg.card_opacity, 0.14, 1.0);
         let glow_factor = crate::state::safe_clamp_f32(cfg.border_glow, 0.10, 1.0);
         Self {
             preset: ThemePreset::LiquidGlass,
             compositor_transparent: true,
             window_alpha: win_a,
-            sidebar_alpha: (win_a * 0.52).clamp(0.28, 0.76),
+            sidebar_alpha: (win_a * 0.56).clamp(0.28, 0.76),
             surface_alpha: card_a,
-            hud_alpha: (win_a * 0.58).clamp(0.32, 0.80),
-            modal_alpha: (card_a + 0.48).clamp(0.80, 0.94),
+            hud_alpha: (win_a * 0.60).clamp(0.32, 0.80),
+            modal_alpha: (card_a + 0.44).clamp(0.46, 0.92),
             input_alpha: (card_a + 0.12).clamp(0.30, 0.74),
             backdrop_blur_strength: 0.88,
             refraction_border: true,
@@ -157,6 +161,8 @@ impl ThemeStyleParams {
             specular_radius_card: 180.0,
             specular_radius_button: 110.0,
             specular_intensity: 0.22 + glow_factor * 0.12,
+            card_radius: crate::state::safe_clamp_f32(cfg.corner_radius, 12.0, 32.0),
+            liquid_glass: cfg.liquid_glass,
         }
     }
 
@@ -186,6 +192,8 @@ impl ThemeStyleParams {
             specular_radius_card: 0.0,
             specular_radius_button: 0.0,
             specular_intensity: 0.0,
+            card_radius: crate::state::safe_clamp_f32(cfg.corner_radius, 0.0, 16.0),
+            liquid_glass: cfg.liquid_glass,
         }
     }
 
@@ -204,32 +212,38 @@ impl ThemeStyleParams {
             .unwrap_or_default()
     }
 
-    /// Card rounding (`10px` default matching Serpantinum `borderRadius: 10`).
+    /// Card rounding (`12..=32px`, default `24px` in Liquid Glass).
     #[inline]
     pub fn card_corner_radius(&self, base_radius: f32) -> CornerRadius {
         let clamped = if self.refraction_border {
-            crate::state::safe_clamp_f32(base_radius.max(8.0), 6.0, 14.0)
+            let eff = if base_radius <= 8.5 {
+                self.card_radius
+            } else {
+                base_radius
+            };
+            crate::state::safe_clamp_f32(eff, 12.0, 32.0)
         } else {
             crate::state::safe_clamp_f32(base_radius, 0.0, 16.0)
         };
         CornerRadius::same(clamped.round() as u8)
     }
 
-    /// Control rounding (`10px` clean rounded glass rect in Liquid Glass, matching Serpantinum buttons/rows).
+    /// Control rounding (full capsule pill in Liquid Glass).
     #[inline]
-    pub fn control_corner_radius(&self, _height: f32, fallback: CornerRadius) -> CornerRadius {
+    pub fn control_corner_radius(&self, height: f32, fallback: CornerRadius) -> CornerRadius {
         if self.refraction_border {
-            CornerRadius::same(10)
+            let h = if height.is_finite() { height } else { 32.0 };
+            CornerRadius::same((h * 0.5).round().clamp(6.0, 28.0) as u8)
         } else {
             fallback
         }
     }
 
-    /// Modal sheet rounding (`12px` in Liquid Glass).
+    /// Modal sheet rounding (`24px` in Liquid Glass).
     #[inline]
     pub fn modal_corner_radius(&self, fallback: CornerRadius) -> CornerRadius {
         if self.refraction_border {
-            CornerRadius::same(12)
+            CornerRadius::same(24)
         } else {
             fallback
         }
@@ -649,6 +663,68 @@ fn build_serpantinum_refracted_glass_mesh(
 }
 
 const INVALID_UNIFORM_OFFSET: u32 = u32::MAX;
+const SPLIT_COMPARE_STACK_KEY: &str = "mq_glass_split_compare_stack";
+const GLASS_PANEL_SCOPE_KEY: &str = "mq_glass_panel_scope_depth";
+
+const ELEM_KIND_PANEL: f32 = 0.0;
+const ELEM_KIND_LENS: f32 = 1.0;
+const ELEM_KIND_THICK: f32 = 2.0;
+const ELEM_KIND_TRANSPARENT_PANEL: f32 = 3.0;
+
+const FLAG_ADAPTIVE_CONTRAST: u32 = 1;
+const FLAG_SPLIT_COMPARE: u32 = 2;
+
+/// Pushes a logical-point X divider coordinate for Split Compare (`css_blur` left, real glass right).
+pub fn push_split_compare_x(ctx: &Context, split_x_logical: f32) {
+    let key = Id::new(SPLIT_COMPARE_STACK_KEY);
+    ctx.data_mut(|d| {
+        let mut stack = d.get_temp::<Vec<f32>>(key).unwrap_or_default();
+        stack.push(split_x_logical);
+        d.insert_temp(key, stack);
+    });
+}
+
+/// Pops the most recent Split Compare divider coordinate from the context stack.
+pub fn pop_split_compare_x(ctx: &Context) {
+    let key = Id::new(SPLIT_COMPARE_STACK_KEY);
+    ctx.data_mut(|d| {
+        if let Some(mut stack) = d.get_temp::<Vec<f32>>(key) {
+            stack.pop();
+            d.insert_temp(key, stack);
+        }
+    });
+}
+
+/// Returns the active Split Compare divider X (logical pts), if any.
+pub fn active_split_compare_x(ctx: &Context) -> Option<f32> {
+    let key = Id::new(SPLIT_COMPARE_STACK_KEY);
+    ctx.data(|d| d.get_temp::<Vec<f32>>(key).and_then(|s| s.last().copied()))
+}
+
+/// Enters a glass panel scope so child buttons/pills automatically render as inward-refracting lenses.
+pub fn push_glass_panel_scope(ctx: &Context) {
+    let key = Id::new(GLASS_PANEL_SCOPE_KEY);
+    ctx.data_mut(|d| {
+        let depth = d.get_temp::<u32>(key).unwrap_or(0);
+        d.insert_temp(key, depth.saturating_add(1));
+    });
+}
+
+/// Exits the innermost glass panel scope.
+pub fn pop_glass_panel_scope(ctx: &Context) {
+    let key = Id::new(GLASS_PANEL_SCOPE_KEY);
+    ctx.data_mut(|d| {
+        let depth = d.get_temp::<u32>(key).unwrap_or(0);
+        d.insert_temp(key, depth.saturating_sub(1));
+    });
+}
+
+/// Returns `true` when currently emitting widgets inside a glass card or modal panel scope.
+#[inline]
+pub fn is_inside_glass_panel(ctx: &Context) -> bool {
+    let key = Id::new(GLASS_PANEL_SCOPE_KEY);
+    ctx.data(|d| d.get_temp::<u32>(key).unwrap_or(0) > 0)
+}
 
 /// Computes a DX12/Vulkan-safe physical pixel scissor rectangle `[x, y, width, height]`
 /// strictly clamped within `[0, screen_size_px[0]] x [0, screen_size_px[1]]`.
@@ -693,14 +769,65 @@ pub fn clamp_scissor_rect_px(
     Some([min_x, min_y, w, h])
 }
 
-struct LiquidGlassCallback {
-    backdrop: Option<Arc<ActiveGpuBackdrop>>,
-    uniforms: LiquidGlassUniforms,
+struct GlassFillRegisterCallback {
+    fill: SceneFill,
+    generation: u64,
+}
+
+impl egui_wgpu::CallbackTrait for GlassFillRegisterCallback {
+    fn prepare(
+        &self,
+        _device: &egui_wgpu::wgpu::Device,
+        _queue: &egui_wgpu::wgpu::Queue,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut egui_wgpu::wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<egui_wgpu::wgpu::CommandBuffer> {
+        if screen_descriptor.size_in_pixels[0] == 0 || screen_descriptor.size_in_pixels[1] == 0 {
+            return Vec::new();
+        }
+        if let Some(resources) = callback_resources.get_mut::<LiquidGlassGpuResources>() {
+            resources.begin_frame_if_needed(self.generation);
+            resources.push_scene_fill(self.fill);
+        }
+        Vec::new()
+    }
+
+    fn finish_prepare(
+        &self,
+        device: &egui_wgpu::wgpu::Device,
+        queue: &egui_wgpu::wgpu::Queue,
+        _egui_encoder: &mut egui_wgpu::wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<egui_wgpu::wgpu::CommandBuffer> {
+        if let Some(resources) = callback_resources.get_mut::<LiquidGlassGpuResources>() {
+            resources.flush_frame_buffers(device, queue);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        _render_pass: &mut egui_wgpu::wgpu::RenderPass<'static>,
+        _callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        // Registration-only callback: visible pill is painted with egui Shape::Rect,
+        // while SceneFill makes it visible to Lens & Thick glass refraction.
+    }
+}
+
+struct LiquidGlassElementCallback {
+    stage: Option<Arc<ActiveGlassStage>>,
+    uniforms: GlassElementUniforms,
+    glass_cfg: LiquidGlassConfig,
+    split_x_px: Option<f32>,
+    is_bright: bool,
     generation: u64,
     slot_offset: AtomicU32,
 }
 
-impl egui_wgpu::CallbackTrait for LiquidGlassCallback {
+impl egui_wgpu::CallbackTrait for LiquidGlassElementCallback {
     fn prepare(
         &self,
         device: &egui_wgpu::wgpu::Device,
@@ -720,21 +847,44 @@ impl egui_wgpu::CallbackTrait for LiquidGlassCallback {
             return Vec::new();
         };
         resources.begin_frame_if_needed(self.generation);
-        if let Some(ref backdrop) = self.backdrop {
-            resources.sync_backdrop(
+        let dpr = if screen_descriptor.pixels_per_point.is_finite()
+            && screen_descriptor.pixels_per_point > 0.0
+        {
+            screen_descriptor.pixels_per_point
+        } else {
+            1.0
+        };
+        if let Some(ref stage) = self.stage {
+            resources.sync_stage_backdrop(
                 device,
                 queue,
                 egui_encoder,
-                &backdrop.source,
+                stage,
                 screen_descriptor.size_in_pixels,
+                dpr,
+            );
+        } else {
+            resources.update_scene_header(
+                screen_descriptor.size_in_pixels,
+                dpr,
+                0.0,
+                &self.glass_cfg,
+                self.is_bright,
             );
         }
-        let mut u = self.uniforms;
-        u.screen_size = [
-            screen_descriptor.size_in_pixels[0].max(1) as f32,
-            screen_descriptor.size_in_pixels[1].max(1) as f32,
-        ];
-        let offset = resources.push_uniforms(&u);
+        if let Some(split_x) = self.split_x_px {
+            resources.set_scene_split_x(split_x);
+        }
+        // Only Panel elements (elem_kind == 0) register into SceneData::panels.
+        // Lenses, Thick slabs, and Transparent panels must not register themselves.
+        if self.uniforms.meta[0] < 0.5 {
+            resources.push_scene_panel(ScenePanel {
+                rect_center_half: self.uniforms.rect_center_half,
+                params: self.uniforms.params,
+                tint: self.uniforms.tint,
+            });
+        }
+        let offset = resources.push_element_uniforms(&self.uniforms);
         self.slot_offset.store(offset, Ordering::Relaxed);
         Vec::new()
     }
@@ -747,7 +897,7 @@ impl egui_wgpu::CallbackTrait for LiquidGlassCallback {
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<egui_wgpu::wgpu::CommandBuffer> {
         if let Some(resources) = callback_resources.get_mut::<LiquidGlassGpuResources>() {
-            resources.flush_uniforms(device, queue);
+            resources.flush_frame_buffers(device, queue);
         }
         Vec::new()
     }
@@ -785,38 +935,74 @@ impl egui_wgpu::CallbackTrait for LiquidGlassCallback {
     }
 }
 
+#[inline]
+fn color_to_norm_rgba(c: Color32) -> [f32; 4] {
+    [
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+        c.a() as f32 / 255.0,
+    ]
+}
+
+#[inline]
+fn is_rect_valid_and_finite(rect: Rect) -> bool {
+    rect.is_positive()
+        && rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+}
+
+#[inline]
+fn safe_ppp(ctx: &Context) -> f32 {
+    let raw = ctx.pixels_per_point();
+    if raw.is_finite() {
+        raw.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn is_circular_icon(rect: Rect, radius_pt: f32) -> bool {
+    let min_side = rect.width().min(rect.height());
+    (rect.width() - rect.height()).abs() <= 2.0 && radius_pt >= min_side * 0.42
+}
+
+struct PreparedElement {
+    stage: Option<Arc<ActiveGlassStage>>,
+    uniforms: GlassElementUniforms,
+    glass_cfg: LiquidGlassConfig,
+    split_x_px: Option<f32>,
+    is_bright: bool,
+    generation: u64,
+    callback_rect: Rect,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn compute_gpu_liquid_glass_uniforms(
+fn compute_element_uniforms(
     ctx: &Context,
     rect: Rect,
     radius_pt: f32,
-    bevel_pt: f32,
-    tint_color: [f32; 4],
-    ior_strength: f32,
-    dispersion: f32,
-    spec_radius_pt: f32,
+    refract_pt: f32,
+    bezel_pt: f32,
+    mag_or_frost: f32,
+    tint_rgba: [f32; 4],
+    elem_kind: f32,
+    shadow: bool,
     hover_t: f32,
-) -> Option<(Option<Arc<ActiveGpuBackdrop>>, LiquidGlassUniforms, u64)> {
-    let screen_rect = ctx.screen_rect();
-    if !screen_rect.is_positive()
-        || !rect.is_positive()
-        || !rect.min.x.is_finite()
-        || !rect.min.y.is_finite()
-        || !rect.max.x.is_finite()
-        || !rect.max.y.is_finite()
-    {
+    tilt_rad: [f32; 2],
+    tap_local_pt: [f32; 2],
+    tap_age: f32,
+    tap_strength: f32,
+    spec_scale: f32,
+    style: &ThemeStyleParams,
+) -> Option<PreparedElement> {
+    if !ctx.screen_rect().is_positive() || !is_rect_valid_and_finite(rect) {
         return None;
     }
-
-    let raw_ppp = ctx.pixels_per_point();
-    let ppp = if raw_ppp.is_finite() {
-        raw_ppp.clamp(0.5, 8.0)
-    } else {
-        1.0
-    };
-    let screen_pts = screen_rect.size();
-    let screen_px = [(screen_pts.x * ppp).max(1.0), (screen_pts.y * ppp).max(1.0)];
-
+    let ppp = safe_ppp(ctx);
     let (xform, opacity) = crate::animation::current_visual_transform(ctx);
     let scale = if xform.scaling.is_finite() && xform.scaling > 0.0 {
         xform.scaling
@@ -824,155 +1010,596 @@ fn compute_gpu_liquid_glass_uniforms(
         1.0
     };
     let rect = xform * rect;
-    if !rect.is_positive()
-        || !rect.min.x.is_finite()
-        || !rect.min.y.is_finite()
-        || !rect.max.x.is_finite()
-        || !rect.max.y.is_finite()
-    {
+    if !is_rect_valid_and_finite(rect) {
         return None;
     }
-    let radius_pt = if radius_pt.is_finite() {
-        (radius_pt * scale).max(0.0)
-    } else {
-        0.0
-    };
-    let bevel_pt = if bevel_pt.is_finite() {
-        (bevel_pt * scale).max(0.0)
-    } else {
-        0.0
-    };
     let op = if opacity.is_finite() {
         opacity.clamp(0.01, 1.0)
     } else {
         1.0
     };
 
-    let phys_min = [rect.left() * ppp, rect.top() * ppp];
-    let phys_size = [
-        (rect.width() * ppp).max(1.0),
-        (rect.height() * ppp).max(1.0),
+    let stage_opt = active_glass_stage(ctx)
+        .filter(|s| s.has_backdrop)
+        .map(Arc::new);
+    let has_stage = stage_opt.is_some();
+    let eff_kind = if has_stage {
+        elem_kind
+    } else {
+        // Without a stage backdrop (Transparent / Solid / missing CustomImage), never sample stale tex_bg.
+        ELEM_KIND_TRANSPARENT_PANEL
+    };
+
+    let half_px = [
+        (rect.width() * 0.5 * ppp).max(0.5),
+        (rect.height() * 0.5 * ppp).max(0.5),
     ];
-    let corner_radius =
-        (radius_pt * ppp).clamp(0.0, (phys_size[0].min(phys_size[1]) * 0.49).max(0.0));
-    let max_bevel = (phys_size[0].min(phys_size[1]) * 0.45).max(0.0);
-    let bevel_width = if bevel_pt > 0.0 && max_bevel > 0.5 {
-        let min_bevel = (2.0 * ppp).min(max_bevel);
-        (bevel_pt * ppp).clamp(min_bevel, max_bevel)
+    let center_px = [rect.center().x * ppp, rect.center().y * ppp];
+    let hmin_px = half_px[0].min(half_px[1]);
+    let radius_px = if radius_pt.is_finite() {
+        (radius_pt * scale * ppp).clamp(0.0, hmin_px)
+    } else {
+        0.0
+    };
+    let refract_px = if refract_pt.is_finite() {
+        (refract_pt * scale * ppp).max(0.0)
+    } else {
+        0.0
+    };
+    let bezel_px = if bezel_pt.is_finite() {
+        (bezel_pt * scale * ppp).max(0.0)
+    } else {
+        0.0
+    };
+    let z_param = if mag_or_frost.is_finite() {
+        mag_or_frost
+    } else if (elem_kind - ELEM_KIND_LENS).abs() < 0.25
+        || (elem_kind - ELEM_KIND_THICK).abs() < 0.25
+    {
+        1.12
     } else {
         0.0
     };
 
-    let cursor_pos = smoothed_pointer_pos(ctx)
-        .filter(|p| p.x.is_finite() && p.y.is_finite())
-        .map(|p| [p.x * ppp, p.y * ppp])
-        .unwrap_or([-10000.0, -10000.0]);
+    let is_bright = stage_opt
+        .as_ref()
+        .map_or(style.liquid_glass.backdrop.is_bright(), |s| s.is_bright);
+    let glass_cfg = stage_opt
+        .as_ref()
+        .map_or(style.liquid_glass, |s| s.glass_cfg);
+    let generation = stage_opt
+        .as_ref()
+        .map_or_else(|| ctx.cumulative_pass_nr(), |s| s.generation);
 
-    let backdrop_opt = active_gpu_backdrop(ctx).map(Arc::new);
-    let has_backdrop = if backdrop_opt.is_some() { 1.0 } else { 0.0 };
-    let (uv_min, uv_size, backdrop_min, backdrop_size, backdrop_dim, generation) =
-        if let Some(ref b) = backdrop_opt {
-            (
-                [b.uv_rect.left(), b.uv_rect.top()],
-                [b.uv_rect.width().max(0.001), b.uv_rect.height().max(0.001)],
-                [b.screen_rect.left() * ppp, b.screen_rect.top() * ppp],
-                [
-                    (b.screen_rect.width() * ppp).max(1.0),
-                    (b.screen_rect.height() * ppp).max(1.0),
-                ],
-                b.backdrop_dim,
-                b.generation,
-            )
+    let split_x_px = active_split_compare_x(ctx).map(|sx| {
+        if !sx.is_finite() {
+            if sx.is_sign_positive() {
+                1.0e6
+            } else {
+                -1.0e6
+            }
         } else {
-            (
-                [0.0, 0.0],
-                [1.0, 1.0],
-                [0.0, 0.0],
-                screen_px,
-                0.0,
-                ctx.cumulative_pass_nr(),
-            )
-        };
+            sx * ppp
+        }
+    });
 
-    let mut effective_tint = tint_color;
-    effective_tint[3] = (effective_tint[3] + backdrop_dim * 0.18).clamp(0.08, 0.90);
+    let mut flags = 0_u32;
+    if is_bright {
+        flags |= FLAG_ADAPTIVE_CONTRAST;
+    }
+    if split_x_px.is_some() {
+        flags |= FLAG_SPLIT_COMPARE;
+    }
 
-    let clamped_disp = if dispersion.is_finite() {
-        dispersion.clamp(0.0, 1.0)
+    let pad_pt = if (eff_kind - ELEM_KIND_THICK).abs() < 0.25 {
+        rect.width().max(rect.height()) * 0.25 + 48.0
+    } else if shadow {
+        if (eff_kind - ELEM_KIND_LENS).abs() < 0.25 {
+            22.0
+        } else {
+            48.0
+        }
     } else {
-        0.0
+        4.0
+    };
+    let callback_rect = rect.expand(pad_pt);
+    if !is_rect_valid_and_finite(callback_rect) {
+        return None;
+    }
+
+    let uniforms = GlassElementUniforms {
+        rect_center_half: [center_px[0], center_px[1], half_px[0], half_px[1]],
+        params: [refract_px, bezel_px, z_param, radius_px],
+        tint: [
+            tint_rgba[0].clamp(0.0, 1.0),
+            tint_rgba[1].clamp(0.0, 1.0),
+            tint_rgba[2].clamp(0.0, 1.0),
+            tint_rgba[3].clamp(0.0, 1.0),
+        ],
+        thick_tilt_tap: [
+            tilt_rad[0],
+            tilt_rad[1],
+            tap_local_pt[0] * scale * ppp,
+            tap_local_pt[1] * scale * ppp,
+        ],
+        state: [
+            tap_age.max(0.0),
+            tap_strength.clamp(0.0, 1.0),
+            if hover_t.is_finite() {
+                hover_t.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            op,
+        ],
+        meta: [
+            eff_kind,
+            if shadow { 1.0 } else { 0.0 },
+            flags as f32,
+            if spec_scale.is_finite() {
+                spec_scale.max(0.0)
+            } else {
+                1.0
+            },
+        ],
     };
 
-    let uniforms = LiquidGlassUniforms {
-        rect_min: phys_min,
-        rect_size: phys_size,
-        screen_size: screen_px,
-        light_dir: [-0.5523 * op, -0.8336 * op],
-        uv_min,
-        uv_size,
-        backdrop_min,
-        backdrop_size,
-        tint_color: effective_tint,
-        corner_radius,
-        bevel_width,
-        ior_strength,
-        dispersion: clamped_disp,
-        cursor_pos,
-        spec_radius: if spec_radius_pt.is_finite() {
-            (spec_radius_pt * scale * ppp).max(0.0)
-        } else {
-            0.0
-        },
-        hover_t: if hover_t.is_finite() {
-            hover_t.clamp(0.0, 1.0)
-        } else {
-            0.0
-        },
-        mode_params: [has_backdrop, effective_tint[3], clamped_disp, 0.0],
-    };
-
-    Some((backdrop_opt, uniforms, generation))
+    Some(PreparedElement {
+        stage: stage_opt,
+        uniforms,
+        glass_cfg,
+        split_x_px,
+        is_bright,
+        generation,
+        callback_rect,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_gpu_liquid_glass_shape(
-    ctx: &Context,
-    rect: Rect,
-    callback_rect: Rect,
-    radius_pt: f32,
-    bevel_pt: f32,
-    tint_color: [f32; 4],
-    ior_strength: f32,
-    dispersion: f32,
-    spec_radius_pt: f32,
-    hover_t: f32,
-) -> Shape {
-    if !callback_rect.is_positive() {
-        return Shape::Noop;
-    }
-    let Some((backdrop_opt, uniforms, generation)) = compute_gpu_liquid_glass_uniforms(
-        ctx,
-        rect,
-        radius_pt,
-        bevel_pt,
-        tint_color,
-        ior_strength,
-        dispersion,
-        spec_radius_pt,
-        hover_t,
-    ) else {
-        return Shape::Noop;
-    };
-
-    Shape::Callback(egui_wgpu::Callback::new_paint_callback(
-        callback_rect,
-        LiquidGlassCallback {
-            backdrop: backdrop_opt,
-            uniforms,
-            generation,
+fn push_gpu_element_shape(prepared: PreparedElement, out: &mut Vec<Shape>) {
+    out.push(Shape::Callback(egui_wgpu::Callback::new_paint_callback(
+        prepared.callback_rect,
+        LiquidGlassElementCallback {
+            stage: prepared.stage,
+            uniforms: prepared.uniforms,
+            glass_cfg: prepared.glass_cfg,
+            split_x_px: prepared.split_x_px,
+            is_bright: prepared.is_bright,
+            generation: prepared.generation,
             slot_offset: AtomicU32::new(INVALID_UNIFORM_OFFSET),
         },
-    ))
+    )));
+}
+
+/// Paints a flat pill shape both onto the UI and into `SceneData::fills` so lenses & thick glass
+/// refract toggle tracks, slider tracks, and recessed input wells.
+pub fn paint_glass_fill_pill(ctx: &Context, painter: &Painter, rect: Rect, color: Color32) {
+    if !is_rect_valid_and_finite(rect) {
+        return;
+    }
+    let min_side = rect.width().min(rect.height());
+    let cr = CornerRadius::same((min_side * 0.5).round().clamp(0.0, 255.0) as u8);
+    painter.rect_filled(rect, cr, color);
+
+    if !is_wgpu_glass_available(ctx)
+        || !ctx.screen_rect().is_positive()
+        || !active_glass_stage(ctx).is_some_and(|s| s.has_backdrop)
+    {
+        return;
+    }
+    let ppp = safe_ppp(ctx);
+    let (xform, opacity) = crate::animation::current_visual_transform(ctx);
+    let tr = xform * rect;
+    if !is_rect_valid_and_finite(tr) {
+        return;
+    }
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let rgba = color_to_norm_rgba(color);
+    let fill = SceneFill {
+        rect_center_half: [
+            tr.center().x * ppp,
+            tr.center().y * ppp,
+            (tr.width() * 0.5 * ppp).max(0.5),
+            (tr.height() * 0.5 * ppp).max(0.5),
+        ],
+        color: [rgba[0], rgba[1], rgba[2], (rgba[3] * op).clamp(0.0, 1.0)],
+    };
+    let generation =
+        active_glass_stage(ctx).map_or_else(|| ctx.cumulative_pass_nr(), |s| s.generation);
+    painter.add(Shape::Callback(egui_wgpu::Callback::new_paint_callback(
+        tr,
+        GlassFillRegisterCallback { fill, generation },
+    )));
+}
+
+/// Collects inward-refracting **Glass Lens** shapes into `out` (magnifier seeing bg + panels + fills).
+#[allow(clippy::too_many_arguments)]
+pub fn collect_glass_lens_shapes(
+    ctx: &Context,
+    rect: Rect,
+    radius: CornerRadius,
+    style: &ThemeStyleParams,
+    tint: Color32,
+    refract_pt: f32,
+    bezel_pt: f32,
+    mag: f32,
+    out: &mut Vec<Shape>,
+) {
+    if !is_rect_valid_and_finite(rect) || !ctx.screen_rect().is_positive() {
+        return;
+    }
+    let r = (radius.nw as f32)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+
+    if is_wgpu_glass_available(ctx) {
+        let tint_rgba = color_to_norm_rgba(tint);
+        if let Some(prepared) = compute_element_uniforms(
+            ctx,
+            rect,
+            r,
+            refract_pt,
+            bezel_pt,
+            mag,
+            tint_rgba,
+            ELEM_KIND_LENS,
+            true,
+            0.0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            style,
+        ) {
+            push_gpu_element_shape(prepared, out);
+        }
+        return;
+    }
+
+    // OpenGL / glow fallback: soft drop shadow + translucent lens fill + inner top-left specular dot.
+    let cr = CornerRadius::same(r.round().clamp(0.0, 255.0) as u8);
+    out.push(Shape::rect_filled(
+        rect.translate(egui::vec2(0.0, 2.0)),
+        cr,
+        Color32::from_black_alpha(44),
+    ));
+    let lens_a = ((tint.a() as f32 / 255.0) * 0.85).clamp(0.18, 0.82);
+    out.push(Shape::rect_filled(
+        rect,
+        cr,
+        with_alpha(blend_color(tint, Color32::WHITE, 0.25), lens_a),
+    ));
+    let spec_pos = Pos2::new(
+        rect.center().x - rect.width() * 0.19,
+        rect.center().y - rect.height() * 0.21,
+    );
+    let spec_r = (rect.width().min(rect.height()) * 0.18).max(1.5);
+    out.push(Shape::circle_filled(
+        spec_pos,
+        spec_r,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 62),
+    ));
+    collect_refractive_gradient_border_shapes(
+        rect,
+        r,
+        style.refraction_top_left,
+        style.refraction_bottom_right,
+        Color32::WHITE,
+        None,
+        style.specular_radius_button,
+        0.35,
+        out,
+    );
+}
+
+/// Paints an inward-refracting **Glass Lens** directly onto `painter`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_glass_lens(
+    ctx: &Context,
+    painter: &Painter,
+    rect: Rect,
+    radius: CornerRadius,
+    style: &ThemeStyleParams,
+    tint: Color32,
+    refract_pt: f32,
+    bezel_pt: f32,
+    mag: f32,
+) {
+    let mut shapes = Vec::new();
+    collect_glass_lens_shapes(
+        ctx,
+        rect,
+        radius,
+        style,
+        tint,
+        refract_pt,
+        bezel_pt,
+        mag,
+        &mut shapes,
+    );
+    for shape in shapes {
+        painter.add(shape);
+    }
+}
+
+/// Paints an outward-refracting **Glass Panel** with explicit refraction, bezel, frost LOD, tint, and shadow.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_glass_panel_ex(
+    ctx: &Context,
+    painter: &Painter,
+    rect: Rect,
+    radius: CornerRadius,
+    style: &ThemeStyleParams,
+    tint: Color32,
+    refract_pt: f32,
+    bezel_pt: f32,
+    frost_lod: f32,
+    hover_t: f32,
+    shadow: bool,
+) {
+    if !is_rect_valid_and_finite(rect) || !ctx.screen_rect().is_positive() {
+        return;
+    }
+    let hover_t = hover_t.clamp(0.0, 1.0);
+    let r = (radius.nw as f32)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+
+    if is_wgpu_glass_available(ctx) {
+        let tint_rgba = color_to_norm_rgba(tint);
+        if let Some(prepared) = compute_element_uniforms(
+            ctx,
+            rect,
+            r,
+            refract_pt,
+            bezel_pt,
+            frost_lod,
+            tint_rgba,
+            ELEM_KIND_PANEL,
+            shadow,
+            hover_t,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            style,
+        ) {
+            let mut shapes = Vec::with_capacity(1);
+            push_gpu_element_shape(prepared, &mut shapes);
+            for shape in shapes {
+                painter.add(shape);
+            }
+        }
+        return;
+    }
+
+    // OpenGL / glow fallback
+    let cr = CornerRadius::same(r.round().clamp(0.0, 255.0) as u8);
+    if shadow && rect.height() >= 18.0 {
+        painter.rect_filled(
+            rect.translate(egui::vec2(0.0, 4.0)).expand(1.5),
+            CornerRadius::same((r + 2.0).round().clamp(1.0, 255.0) as u8),
+            Color32::from_black_alpha(42),
+        );
+    }
+    if let Some(mesh) =
+        build_serpantinum_refracted_glass_mesh(ctx, rect, r, hover_t, false, Some(tint))
+    {
+        painter.add(Shape::Mesh(mesh.into()));
+    }
+    let fallback_a = ((tint.a() as f32 / 255.0) + 0.05 * hover_t).clamp(0.16, 0.90);
+    painter.rect_filled(rect, cr, with_alpha(tint, fallback_a));
+    if style.inner_sheen_alpha > 0 && rect.height() > 14.0 && rect.width() > 16.0 {
+        let sheen_h = (rect.height() * 0.22).clamp(4.0, 14.0);
+        let sheen_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+            Pos2::new(
+                rect.right() - 1.0,
+                (rect.top() + sheen_h).min(rect.bottom() - 1.5),
+            ),
+        );
+        if let Some(mesh) = build_vertical_rounded_fade_mesh(
+            sheen_rect,
+            r,
+            Color32::from_rgba_unmultiplied(255, 255, 255, style.inner_sheen_alpha),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0),
+        ) {
+            painter.add(Shape::Mesh(mesh.into()));
+        }
+    }
+    paint_refractive_gradient_border(
+        painter,
+        rect,
+        r,
+        style.refraction_top_left,
+        style.refraction_bottom_right,
+        Color32::WHITE,
+        smoothed_pointer_pos(ctx),
+        style.specular_radius_card,
+        hover_t,
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThickGlassState {
+    rx: f32,
+    ry: f32,
+    vx: f32,
+    vy: f32,
+    tap_time: f64,
+    tap_local_pt: [f32; 2],
+}
+
+impl Default for ThickGlassState {
+    fn default() -> Self {
+        Self {
+            rx: 0.0,
+            ry: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            tap_time: -1.0e9,
+            tap_local_pt: [0.0, 0.0],
+        }
+    }
+}
+
+/// Paints a per-pixel 3D ray-traced **Thick Glass** slab with interactive pointer tilt,
+/// spring settle (stiffness 170, damping 13), Snell dispersion, TIR mirror rim, and tap ripples.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_thick_glass_slab(
+    ctx: &Context,
+    painter: &Painter,
+    rect: Rect,
+    radius: CornerRadius,
+    style: &ThemeStyleParams,
+    tint: Color32,
+    mag: f32,
+    max_tilt_deg: f32,
+    tap_id: Id,
+    allow_ripple: bool,
+) {
+    if !is_rect_valid_and_finite(rect) || !ctx.screen_rect().is_positive() {
+        return;
+    }
+    let reduced = crate::animation::animations_disabled(ctx);
+    let now = ctx.input(|i| i.time);
+    let dt = crate::animation::frame_dt(ctx);
+    let state_key = tap_id.with("mq_thick_glass_state");
+    let mut state = ctx
+        .data(|d| d.get_temp::<ThickGlassState>(state_key))
+        .unwrap_or_default();
+
+    let max_rad = if max_tilt_deg.is_finite() {
+        max_tilt_deg.clamp(0.0, 45.0).to_radians()
+    } else {
+        0.0
+    };
+    let (mut gx, mut gy) = (0.0_f32, 0.0_f32);
+    if max_rad > 0.0 {
+        if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+            let dx = (pos.x - rect.center().x) / (rect.width() * 0.5).max(1.0);
+            let dy = (pos.y - rect.center().y) / (rect.height() * 0.5).max(1.0);
+            if dx.abs() < 1.6 && dy.abs() < 1.6 {
+                gx = dy.clamp(-1.0, 1.0) * max_rad;
+                gy = dx.clamp(-1.0, 1.0) * max_rad;
+            }
+        }
+    }
+
+    if reduced {
+        state.rx = gx;
+        state.ry = gy;
+        state.vx = 0.0;
+        state.vy = 0.0;
+    } else {
+        let sub_dt = dt.clamp(1.0 / 480.0, 0.05) * 0.25;
+        for _ in 0..4 {
+            state.vx += ((gx - state.rx) * 170.0 - state.vx * 13.0) * sub_dt;
+            state.rx += state.vx * sub_dt;
+            state.vy += ((gy - state.ry) * 170.0 - state.vy * 13.0) * sub_dt;
+            state.ry += state.vy * sub_dt;
+        }
+        if (gx - state.rx).abs() > 0.001
+            || (gy - state.ry).abs() > 0.001
+            || state.vx.abs() > 0.005
+            || state.vy.abs() > 0.005
+        {
+            crate::animation::mark_animation_active(ctx);
+        }
+    }
+
+    if allow_ripple && !reduced {
+        let pressed_pos = ctx.input(|i| {
+            if i.pointer.primary_pressed() {
+                i.pointer.interact_pos().or(i.pointer.hover_pos())
+            } else {
+                None
+            }
+        });
+        if let Some(pos) = pressed_pos.filter(|p| rect.contains(*p)) {
+            state.tap_time = now;
+            state.tap_local_pt = [pos.x - rect.center().x, pos.y - rect.center().y];
+        }
+    }
+
+    let tap_age = (now - state.tap_time).max(0.0) as f32;
+    let tap_strength = if allow_ripple && !reduced && state.tap_time > -1.0e8 && tap_age < 4.0 {
+        crate::animation::mark_animation_active(ctx);
+        1.0
+    } else {
+        0.0
+    };
+
+    ctx.data_mut(|d| {
+        d.insert_temp(state_key, state);
+    });
+
+    let hmin_pt = rect.width().min(rect.height()) * 0.5;
+    let r = (radius.nw as f32).min(hmin_pt);
+    let eff_mag = if mag.is_finite() && mag > 0.0 {
+        mag
+    } else {
+        1.35
+    };
+
+    if is_wgpu_glass_available(ctx) {
+        let tint_rgba = color_to_norm_rgba(tint);
+        if let Some(prepared) = compute_element_uniforms(
+            ctx,
+            rect,
+            r,
+            hmin_pt * 0.5,
+            hmin_pt * 0.28,
+            eff_mag,
+            tint_rgba,
+            ELEM_KIND_THICK,
+            true,
+            0.0,
+            [state.rx, state.ry],
+            state.tap_local_pt,
+            tap_age,
+            tap_strength,
+            1.0,
+            style,
+        ) {
+            let mut shapes = Vec::with_capacity(1);
+            push_gpu_element_shape(prepared, &mut shapes);
+            for shape in shapes {
+                painter.add(shape);
+            }
+        }
+        return;
+    }
+
+    // OpenGL / glow fallback: glossy thick pill approximation
+    let cr = CornerRadius::same(r.round().clamp(0.0, 255.0) as u8);
+    painter.rect_filled(
+        rect.translate(egui::vec2(0.0, 5.0)).expand(2.0),
+        CornerRadius::same((r + 2.0).round().clamp(1.0, 255.0) as u8),
+        Color32::from_black_alpha(64),
+    );
+    let body_a = (tint.a() as f32 / 255.0).max(0.24).clamp(0.24, 0.72);
+    painter.rect_filled(
+        rect,
+        cr,
+        with_alpha(blend_color(tint, Color32::WHITE, 0.14), body_a),
+    );
+    paint_refractive_gradient_border(
+        painter,
+        rect,
+        r,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 168),
+        Color32::from_rgba_unmultiplied(180, 220, 255, 96),
+        Color32::WHITE,
+        smoothed_pointer_pos(ctx),
+        style.specular_radius_card,
+        0.55,
+    );
 }
 
 /// Collects Liquid Glass shapes (`egui_wgpu::CallbackTrait` on wgpu, or translucent `Mesh` + bevel
@@ -988,68 +1615,136 @@ pub fn collect_glass_underlay_shapes(
     is_button: bool,
     out: &mut Vec<Shape>,
 ) {
-    if !rect.is_positive() || !ctx.screen_rect().is_positive() || !style.refraction_border {
+    if !is_rect_valid_and_finite(rect)
+        || !ctx.screen_rect().is_positive()
+        || !style.refraction_border
+    {
         return;
     }
 
     let hover_t = hover_t.clamp(0.0, 1.0);
     let r = (radius.nw as f32)
-        .min(rect.width() * 0.49)
-        .min(rect.height() * 0.49);
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
 
     if is_wgpu_glass_available(ctx) {
-        let bevel_pt = (rect.width().min(rect.height()) * 0.28).clamp(4.0, 12.0);
-        let has_custom_backdrop = active_gpu_backdrop(ctx).is_some();
-        let (tint, dispersion) = if has_custom_backdrop {
-            let veil_a = if is_button {
-                0.32 + 0.06 * hover_t
+        let has_stage = active_glass_stage(ctx).is_some_and(|s| s.has_backdrop);
+        let is_bright = active_glass_stage(ctx)
+            .map_or(style.liquid_glass.backdrop.is_bright(), |s| s.is_bright);
+        if is_button && is_inside_glass_panel(ctx) && has_stage {
+            let is_small = rect.height() <= 32.0;
+            let (lens_refract, lens_bezel, lens_mag) = if is_small {
+                (7.0, 8.0, 1.06)
             } else {
-                0.28 + 0.05 * hover_t
+                (11.0, 13.0, 1.12)
             };
-            ([16.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, veil_a], 0.11)
+            let base_a = if is_bright { 0.40 } else { 0.28 };
+            let tint = [
+                12.0 / 255.0,
+                14.0 / 255.0,
+                20.0 / 255.0,
+                (base_a + 0.08 * hover_t).clamp(0.18, 0.58),
+            ];
+            if let Some(prepared) = compute_element_uniforms(
+                ctx,
+                rect,
+                r,
+                lens_refract,
+                lens_bezel,
+                lens_mag,
+                tint,
+                ELEM_KIND_LENS,
+                true,
+                hover_t,
+                [0.0, 0.0],
+                [0.0, 0.0],
+                0.0,
+                0.0,
+                1.0,
+                style,
+            ) {
+                push_gpu_element_shape(prepared, out);
+            }
+            return;
+        }
+
+        let (refract_pt, bezel_pt, tint, shadow) = if is_button && is_circular_icon(rect, r) {
+            (
+                r,
+                r,
+                [
+                    12.0 / 255.0,
+                    14.0 / 255.0,
+                    18.0 / 255.0,
+                    ((if is_bright { 0.36 } else { 0.22 }) + 0.08 * hover_t).clamp(0.16, 0.56),
+                ],
+                false,
+            )
+        } else if is_button {
+            (
+                22.0,
+                20.0,
+                [
+                    14.0 / 255.0,
+                    16.0 / 255.0,
+                    22.0 / 255.0,
+                    if has_stage {
+                        ((if is_bright { 0.42 } else { 0.30 }) + 0.08 * hover_t).clamp(0.18, 0.62)
+                    } else {
+                        (style.surface_alpha + 0.14 + 0.08 * hover_t).clamp(0.32, 0.84)
+                    },
+                ],
+                false,
+            )
         } else {
-            let body_a = if is_button {
-                (style.surface_alpha + 0.14 + 0.08 * hover_t).clamp(0.32, 0.84)
-            } else {
-                (style.surface_alpha + 0.06 + 0.05 * hover_t).clamp(0.24, 0.80)
-            };
-            let rgb = if is_button {
-                [28.0 / 255.0, 33.0 / 255.0, 44.0 / 255.0]
-            } else {
-                [22.0 / 255.0, 26.0 / 255.0, 36.0 / 255.0]
-            };
-            ([rgb[0], rgb[1], rgb[2], body_a], 0.22)
+            (
+                38.0,
+                32.0,
+                [
+                    8.0 / 255.0,
+                    10.0 / 255.0,
+                    12.0 / 255.0,
+                    if has_stage {
+                        let min_a = if is_bright { 0.38 } else { 0.18 };
+                        (style.surface_alpha.max(min_a) + 0.04 * hover_t).clamp(0.14, 0.82)
+                    } else {
+                        (style.surface_alpha + 0.06 + 0.05 * hover_t).clamp(0.24, 0.80)
+                    },
+                ],
+                true,
+            )
         };
-        let spec_r = if is_button {
-            style.specular_radius_button
-        } else {
-            style.specular_radius_card
-        };
-        let shape = build_gpu_liquid_glass_shape(
+
+        if let Some(prepared) = compute_element_uniforms(
             ctx,
             rect,
-            rect.expand(3.0),
             r,
-            bevel_pt,
+            refract_pt,
+            bezel_pt,
+            0.0,
             tint,
-            if is_button { 0.036 } else { 0.045 },
-            dispersion,
-            spec_r,
+            ELEM_KIND_PANEL,
+            shadow,
             hover_t,
-        );
-        if !matches!(shape, Shape::Noop) {
-            out.push(shape);
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            style,
+        ) {
+            push_gpu_element_shape(prepared, out);
         }
         return;
     }
 
-    let cr = CornerRadius::same(r.round() as u8);
+    let cr = CornerRadius::same(r.round().clamp(0.0, 255.0) as u8);
 
     // Fallback (OpenGL / glow / unit tests): subtle drop shadow
     if rect.height() >= 18.0 {
         out.push(Shape::rect_stroke(
             rect.translate(egui::vec2(0.0, 1.5)).expand(1.0),
-            CornerRadius::same((r + 1.0).round().clamp(1.0, 20.0) as u8),
+            CornerRadius::same((r + 1.0).round().clamp(1.0, 34.0) as u8),
             Stroke::new(
                 2.0_f32,
                 Color32::from_black_alpha(if is_button { 24 } else { 32 }),
@@ -1058,8 +1753,6 @@ pub fn collect_glass_underlay_shapes(
         ));
     }
 
-    // Fallback: custom wallpaper refraction mesh if an explicit CustomImage is active,
-    // otherwise true translucent frosted glass fill over the transparent window.
     if let Some(glass_mesh) =
         build_serpantinum_refracted_glass_mesh(ctx, rect, r, hover_t, is_button, None)
     {
@@ -1120,7 +1813,10 @@ pub fn paint_glass_surface_overlay(
     hover_t: f32,
     is_button: bool,
 ) {
-    if !rect.is_positive() || !ctx.screen_rect().is_positive() || !style.refraction_border {
+    if !is_rect_valid_and_finite(rect)
+        || !ctx.screen_rect().is_positive()
+        || !style.refraction_border
+    {
         return;
     }
 
@@ -1142,8 +1838,8 @@ pub fn paint_glass_surface_overlay(
 
     if !is_wgpu_glass_available(ctx) {
         let r = (radius.nw as f32)
-            .min(rect.width() * 0.49)
-            .min(rect.height() * 0.49);
+            .min(rect.width() * 0.5)
+            .min(rect.height() * 0.5);
         paint_refractive_gradient_border(
             painter,
             rect,
@@ -1175,19 +1871,23 @@ pub fn collect_tinted_glass_pill_shapes(
     hover_t: f32,
     out: &mut Vec<Shape>,
 ) {
-    if !rect.is_positive() || !ctx.screen_rect().is_positive() || !style.refraction_border {
+    if !is_rect_valid_and_finite(rect)
+        || !ctx.screen_rect().is_positive()
+        || !style.refraction_border
+    {
         return;
     }
     let hover_t = hover_t.clamp(0.0, 1.0);
     let r = (radius.nw as f32)
-        .min(rect.width() * 0.49)
-        .min(rect.height() * 0.49);
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
 
     if is_wgpu_glass_available(ctx) {
-        let bevel_pt = (rect.width().min(rect.height()) * 0.28).clamp(4.0, 11.0);
-        let has_custom_backdrop = active_gpu_backdrop(ctx).is_some();
-        let pill_alpha = if has_custom_backdrop {
-            0.32 + 0.08 * hover_t
+        let has_stage = active_glass_stage(ctx).is_some_and(|s| s.has_backdrop);
+        let pill_alpha = if tint.a() < 250 {
+            (tint.a() as f32 / 255.0 + 0.05 * hover_t).clamp(0.04, 0.88)
+        } else if has_stage {
+            (0.40 + 0.08 * hover_t).clamp(0.32, 0.56)
         } else {
             (style.surface_alpha + 0.16 + 0.09 * hover_t).clamp(0.36, 0.84)
         };
@@ -1197,20 +1897,53 @@ pub fn collect_tinted_glass_pill_shapes(
             tint.b() as f32 / 255.0,
             pill_alpha,
         ];
-        let shape = build_gpu_liquid_glass_shape(
+        if is_inside_glass_panel(ctx) && has_stage {
+            if let Some(prepared) = compute_element_uniforms(
+                ctx,
+                rect,
+                r,
+                12.0,
+                14.0,
+                1.12,
+                tint_norm,
+                ELEM_KIND_LENS,
+                true,
+                hover_t,
+                [0.0, 0.0],
+                [0.0, 0.0],
+                0.0,
+                0.0,
+                1.0,
+                style,
+            ) {
+                push_gpu_element_shape(prepared, out);
+            }
+            return;
+        }
+        let (refract_pt, bezel_pt) = if is_circular_icon(rect, r) {
+            (r, r)
+        } else {
+            (22.0, 20.0)
+        };
+        if let Some(prepared) = compute_element_uniforms(
             ctx,
             rect,
-            rect.expand(3.0),
             r,
-            bevel_pt,
+            refract_pt,
+            bezel_pt,
+            0.0,
             tint_norm,
-            0.036,
-            if has_custom_backdrop { 0.11 } else { 0.22 },
-            style.specular_radius_button,
+            ELEM_KIND_PANEL,
+            false,
             hover_t,
-        );
-        if !matches!(shape, Shape::Noop) {
-            out.push(shape);
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            style,
+        ) {
+            push_gpu_element_shape(prepared, out);
         }
         return;
     }
@@ -1230,7 +1963,7 @@ pub fn collect_tinted_glass_pill_shapes(
     };
     out.push(Shape::rect_filled(
         rect.shrink(0.5),
-        CornerRadius::same(r.round() as u8),
+        CornerRadius::same(r.round().clamp(0.0, 255.0) as u8),
         Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), fill_a),
     ));
     collect_refractive_gradient_border_shapes(
@@ -1288,7 +2021,7 @@ pub fn paint_liquid_glass_selection_halo(
     );
 }
 
-/// Renders Serpantinum's frosted transparent left sidebar directly over the blurred wallpaper.
+/// Renders the refracting left sidebar dock (soft WGSL specular rim on wgpu, hairline on glow).
 pub fn paint_sidebar_glass_dock(
     ctx: &Context,
     painter: &Painter,
@@ -1296,28 +2029,34 @@ pub fn paint_sidebar_glass_dock(
     style: &ThemeStyleParams,
     tokens: &Tokens,
 ) {
-    if !rect.is_positive() || !ctx.screen_rect().is_positive() || !style.refraction_border {
+    if !is_rect_valid_and_finite(rect)
+        || !ctx.screen_rect().is_positive()
+        || !style.refraction_border
+    {
         return;
     }
 
     if is_wgpu_glass_available(ctx) {
-        let alpha = if active_gpu_backdrop(ctx).is_some() {
-            0.34
+        let alpha = if active_glass_stage(ctx).is_some_and(|s| s.has_backdrop) {
+            (style.sidebar_alpha * 0.72).clamp(0.22, 0.56)
         } else {
             (style.sidebar_alpha * 0.82).clamp(0.24, 0.72)
         };
-        painter.add(build_gpu_liquid_glass_shape(
+        let tint = with_alpha(Color32::from_rgb(8, 10, 12), alpha);
+        paint_glass_panel_ex(
             ctx,
+            painter,
             rect,
-            rect,
+            CornerRadius::ZERO,
+            style,
+            tint,
+            28.0,
+            22.0,
+            0.8,
             0.0,
-            0.0,
-            [18.0 / 255.0, 22.0 / 255.0, 30.0 / 255.0, alpha],
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ));
+            false,
+        );
+        return;
     } else if let Some(backdrop) = active_backdrop_texture(ctx) {
         let mut mesh = Mesh::with_texture(backdrop.tex_id);
         let col = Color32::from_rgb(176, 180, 190);
@@ -1354,7 +2093,7 @@ pub fn paint_sidebar_glass_dock(
         );
     }
 
-    // Fine 1px glass separator edge
+    // Fine 1px glass separator edge on OpenGL / glow fallback only
     painter.line_segment(
         [
             Pos2::new(rect.right() - 0.5, rect.top()),
@@ -1364,7 +2103,7 @@ pub fn paint_sidebar_glass_dock(
     );
 }
 
-/// Renders bottom HUD dock using frosted blurred wallpaper glass + 1px upper hairline.
+/// Renders the bottom HUD dock as refracting Liquid Glass (soft specular rim on wgpu, hairline on glow).
 pub fn paint_hud_glass_dock(
     ctx: &Context,
     painter: &Painter,
@@ -1372,27 +2111,33 @@ pub fn paint_hud_glass_dock(
     style: &ThemeStyleParams,
     tokens: &Tokens,
 ) {
-    if !rect.is_positive() || !ctx.screen_rect().is_positive() || !style.refraction_border {
+    if !is_rect_valid_and_finite(rect)
+        || !ctx.screen_rect().is_positive()
+        || !style.refraction_border
+    {
         return;
     }
     if is_wgpu_glass_available(ctx) {
-        let alpha = if active_gpu_backdrop(ctx).is_some() {
-            0.37
+        let alpha = if active_glass_stage(ctx).is_some_and(|s| s.has_backdrop) {
+            (style.hud_alpha * 0.72).clamp(0.24, 0.58)
         } else {
             (style.hud_alpha * 0.84).clamp(0.26, 0.76)
         };
-        painter.add(build_gpu_liquid_glass_shape(
+        let tint = with_alpha(Color32::from_rgb(8, 10, 12), alpha);
+        paint_glass_panel_ex(
             ctx,
+            painter,
             rect,
-            rect,
+            CornerRadius::ZERO,
+            style,
+            tint,
+            26.0,
+            20.0,
+            0.8,
             0.0,
-            0.0,
-            [18.0 / 255.0, 22.0 / 255.0, 30.0 / 255.0, alpha],
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ));
+            false,
+        );
+        return;
     } else if let Some(backdrop) = active_backdrop_texture(ctx) {
         let mut mesh = Mesh::with_texture(backdrop.tex_id);
         let col = Color32::from_rgb(168, 172, 182);
@@ -1504,7 +2249,9 @@ pub fn show_themed_card<R>(
 
     let mut prepared = frame.begin(ui);
     let overlay_slot = prepared.content_ui.painter().add(Shape::Noop);
+    push_glass_panel_scope(ui.ctx());
     let inner = add_contents(&mut prepared.content_ui);
+    pop_glass_panel_scope(ui.ctx());
     let frame_resp = prepared.end(ui);
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let hovered = pointer_pos.is_some_and(|pos| frame_resp.rect.contains(pos));
@@ -1764,10 +2511,16 @@ mod tests {
         assert!(glass.backdrop_blur_strength > 0.5);
         assert!(glass.window_alpha < 1.0);
         assert!(glass.surface_alpha < 1.0);
-        assert_eq!(glass.card_corner_radius(10.0), CornerRadius::same(10));
+        assert_eq!(glass.card_corner_radius(24.0), CornerRadius::same(24));
+        assert_eq!(glass.card_corner_radius(8.0), CornerRadius::same(24));
+        assert_eq!(glass.card_corner_radius(16.0), CornerRadius::same(16));
         assert_eq!(
             glass.control_corner_radius(32.0, CornerRadius::same(6)),
-            CornerRadius::same(10)
+            CornerRadius::same(16)
+        );
+        assert_eq!(
+            glass.modal_corner_radius(CornerRadius::same(8)),
+            CornerRadius::same(24)
         );
 
         let trans = ThemeStyleParams::from_config(&ThemeConfig::preset_translucent());
@@ -1857,11 +2610,16 @@ mod tests {
 
     #[test]
     fn gpu_liquid_glass_uniforms_alignment_dpi_scaling_and_callback_dispatch() {
-        assert_eq!(std::mem::size_of::<LiquidGlassUniforms>(), 128);
-        assert_eq!(std::mem::size_of::<LiquidGlassUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<GlassElementUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<GlassElementUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ScenePanel>(), 48);
+        assert_eq!(std::mem::size_of::<SceneFill>(), 32);
+        assert_eq!(std::mem::size_of::<crate::theme::SceneData>(), 2368);
+        assert_eq!(std::mem::size_of::<crate::theme::SceneData>() % 16, 0);
 
         let ctx = Context::default();
         ctx.set_pixels_per_point(2.0);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
         let cfg = ThemeConfig::preset_liquid_glass();
         let style = ThemeStyleParams::from_config(&cfg);
         let tokens = Tokens::from_config(&cfg);
@@ -1872,7 +2630,7 @@ mod tests {
         collect_glass_underlay_shapes(
             &ctx,
             rect,
-            CornerRadius::same(10),
+            CornerRadius::same(24),
             &style,
             &tokens,
             0.5,
@@ -1893,96 +2651,154 @@ mod tests {
             "OpenGL/glow fallback must render translucent frosted glass fill (not opaque)"
         );
 
-        // 2. Without custom wallpaper, GPU uniforms select transparent compositor glass mode (mode_params[0] == 0.0)
+        // 2. Without active stage backdrop, GPU element uniforms select TransparentPanel (elem_kind == 3.0)
         crate::theme::mark_wgpu_glass_available_for_test(&ctx);
-        let (backdrop_opt, transparent_u, _) = compute_gpu_liquid_glass_uniforms(
+        let transparent_p = compute_element_uniforms(
             &ctx,
             rect,
-            10.0,
-            8.0,
-            [0.09, 0.10, 0.14, 0.38],
-            0.045,
-            0.22,
-            180.0,
+            24.0,
+            32.0,
+            24.0,
+            0.0,
+            [0.03, 0.04, 0.05, 0.24],
+            ELEM_KIND_PANEL,
+            true,
             0.5,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            &style,
         )
-        .expect("transparent uniforms");
-        assert!(backdrop_opt.is_none());
-        assert_eq!(transparent_u.mode_params[0], 0.0);
-        assert!(
-            transparent_u.mode_params[1] > 0.1 && transparent_u.mode_params[1] < 0.85,
-            "transparent glass body alpha must stay translucent, got {}",
-            transparent_u.mode_params[1]
+        .expect("transparent panel uniforms");
+        assert!(transparent_p.stage.is_none());
+        assert_eq!(transparent_p.uniforms.meta[0], ELEM_KIND_TRANSPARENT_PANEL);
+        assert_eq!(
+            transparent_p.uniforms.rect_center_half,
+            [220.0, 120.0, 200.0, 80.0]
         );
-        assert!(transparent_u.mode_params[2] > 0.0);
+        assert_eq!(transparent_p.uniforms.params[3], 48.0);
 
-        // 3. With explicit CustomImage GPU backdrop, mode_params[0] switches to 1.0 (wallpaper refraction)
-        crate::theme::store_active_gpu_backdrop(
+        // 3. With active procedural Silk stage, panel stays ELEM_KIND_PANEL and lens becomes ELEM_KIND_LENS
+        crate::theme::store_active_glass_stage(
             &ctx,
-            Some(ActiveGpuBackdrop {
-                source: crate::theme::GpuBackdropSource {
-                    key: "custom.png".to_string(),
-                    width: 4,
-                    height: 4,
-                    rgba: Arc::new(vec![128_u8; 4 * 4 * 4]),
-                },
-                screen_rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0)),
-                uv_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                backdrop_dim: 0.15,
+            Some(ActiveGlassStage {
+                has_backdrop: true,
+                kind: 0,
+                time_sec: 0.0,
+                custom_img: None,
+                dim_rgb: [0.04, 0.04, 0.04],
+                dim_alpha: 0.14,
+                window_alpha: 0.96,
+                is_bright: false,
+                glass_cfg: cfg.liquid_glass,
                 generation: 1,
             }),
         );
-        let (backdrop_some, refracting_u, _) = compute_gpu_liquid_glass_uniforms(
+
+        let panel_p = compute_element_uniforms(
             &ctx,
             rect,
-            10.0,
-            8.0,
-            [0.06, 0.07, 0.09, 0.28],
-            0.045,
-            0.11,
-            180.0,
+            24.0,
+            38.0,
+            32.0,
+            0.0,
+            [0.03, 0.04, 0.05, 0.24],
+            ELEM_KIND_PANEL,
+            true,
             0.5,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            &style,
         )
-        .expect("custom backdrop uniforms");
-        assert!(backdrop_some.is_some());
-        assert_eq!(refracting_u.mode_params[0], 1.0);
-        crate::theme::store_active_gpu_backdrop(&ctx, None);
+        .expect("panel uniforms");
+        assert!(panel_p.stage.is_some());
+        assert_eq!(panel_p.uniforms.meta[0], ELEM_KIND_PANEL);
+        assert_eq!(panel_p.uniforms.meta[1], 1.0);
 
-        // 4. When wgpu glass is active, emits PaintCallback with coordinates scaled by pixels_per_point (2.0)
-        let shape = build_gpu_liquid_glass_shape(
+        // Split compare stack toggles FLAG_SPLIT_COMPARE cleanly and restores when popped
+        push_split_compare_x(&ctx, 100.0);
+        assert_eq!(active_split_compare_x(&ctx), Some(100.0));
+        let split_p = compute_element_uniforms(
             &ctx,
             rect,
-            rect.expand(3.0),
-            10.0,
-            8.0,
-            [0.06, 0.07, 0.09, 0.25],
-            0.045,
-            0.24,
-            180.0,
-            0.5,
-        );
-        let Shape::Callback(cb) = shape else {
-            panic!("expected Shape::Callback when wgpu is active");
-        };
-        let glass_cb = cb
-            .callback
-            .downcast_ref::<egui_wgpu::Callback>()
-            .expect("expected egui_wgpu::Callback");
-        let _ = glass_cb;
+            24.0,
+            38.0,
+            32.0,
+            0.0,
+            [0.03, 0.04, 0.05, 0.24],
+            ELEM_KIND_PANEL,
+            true,
+            0.0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            1.0,
+            &style,
+        )
+        .expect("split uniforms");
+        assert_eq!(split_p.split_x_px, Some(200.0));
+        assert_ne!((split_p.uniforms.meta[2] as u32) & FLAG_SPLIT_COMPARE, 0);
+        pop_split_compare_x(&ctx);
+        assert_eq!(active_split_compare_x(&ctx), None);
 
-        let mut gpu_shapes = Vec::new();
+        // Glass panel scope turns buttons into inward-refracting Lenses (elem_kind == 1.0)
+        assert!(!is_inside_glass_panel(&ctx));
+        push_glass_panel_scope(&ctx);
+        assert!(is_inside_glass_panel(&ctx));
+        let mut scoped_btn = Vec::new();
         collect_glass_underlay_shapes(
             &ctx,
             rect,
-            CornerRadius::same(10),
+            CornerRadius::same(16),
             &style,
             &tokens,
-            0.5,
-            false,
-            &mut gpu_shapes,
+            0.2,
+            true,
+            &mut scoped_btn,
         );
-        assert_eq!(gpu_shapes.len(), 1);
-        assert!(matches!(gpu_shapes[0], Shape::Callback(_)));
+        assert_eq!(scoped_btn.len(), 1);
+        assert!(matches!(scoped_btn[0], Shape::Callback(_)));
+        let lens_cb = match &scoped_btn[0] {
+            Shape::Callback(cb) => cb
+                .callback
+                .downcast_ref::<egui_wgpu::Callback>()
+                .expect("expected egui_wgpu::Callback"),
+            _ => unreachable!(),
+        };
+        let _ = lens_cb;
+        pop_glass_panel_scope(&ctx);
+        assert!(!is_inside_glass_panel(&ctx));
+
+        // Thick slab uniforms emit elem_kind == 2.0
+        let thick_p = compute_element_uniforms(
+            &ctx,
+            rect,
+            18.0,
+            20.0,
+            11.2,
+            1.35,
+            [1.0, 1.0, 1.0, 0.06],
+            ELEM_KIND_THICK,
+            true,
+            0.0,
+            [0.1, -0.2],
+            [5.0, -3.0],
+            0.4,
+            1.0,
+            1.0,
+            &style,
+        )
+        .expect("thick uniforms");
+        assert_eq!(thick_p.uniforms.meta[0], ELEM_KIND_THICK);
+        assert!(thick_p.callback_rect.width() > rect.width() + 90.0);
+
+        crate::theme::store_active_glass_stage(&ctx, None);
     }
 
     #[test]

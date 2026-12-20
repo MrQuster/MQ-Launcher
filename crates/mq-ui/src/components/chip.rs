@@ -80,27 +80,57 @@ impl<'a> FilterChip<'a> {
         );
         let visual_rect = anim.transform_rect(rect);
 
+        let style = crate::theme_styles::ThemeStyleParams::active(ui.ctx());
+        let chip_r = style.control_corner_radius(visual_rect.height(), RADIUS_TAG);
         let painter = ui.painter();
         let bg_idle =
             crate::theme_styles::lerp_rgba(tokens.bg_input, tokens.bg_surface_hover, active_t);
         let bg_fill =
             crate::theme_styles::lerp_rgba(bg_idle, tokens.bg_surface_hover, anim.hover_t * 0.55);
 
-        let idle_stroke = crate::theme_styles::lerp_rgba(
-            tokens.border.gamma_multiply(0.6),
-            tokens.border_strong,
-            active_t,
-        );
-        let stroke_color =
-            crate::theme_styles::lerp_rgba(idle_stroke, tokens.border_strong, anim.hover_t * 0.7);
+        if style.refraction_border {
+            let tint = if self.active || active_t > 0.05 {
+                let base = self.dot_color.unwrap_or(tokens.accent);
+                let alpha = (0.28 + 0.16 * active_t + 0.08 * anim.hover_t).clamp(0.18, 0.52);
+                crate::theme_styles::with_alpha(base, alpha)
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    255,
+                    255,
+                    255,
+                    (18.0 + 18.0 * anim.hover_t).round() as u8,
+                )
+            };
+            crate::theme_styles::paint_tinted_glass_pill(
+                ui.ctx(),
+                painter,
+                visual_rect,
+                chip_r,
+                &style,
+                tokens,
+                tint,
+                anim.hover_t.max(active_t * 0.5),
+            );
+        } else {
+            let idle_stroke = crate::theme_styles::lerp_rgba(
+                tokens.border.gamma_multiply(0.6),
+                tokens.border_strong,
+                active_t,
+            );
+            let stroke_color = crate::theme_styles::lerp_rgba(
+                idle_stroke,
+                tokens.border_strong,
+                anim.hover_t * 0.7,
+            );
 
-        painter.rect(
-            visual_rect,
-            RADIUS_TAG,
-            bg_fill,
-            Stroke::new(1.0_f32, stroke_color),
-            egui::StrokeKind::Inside,
-        );
+            painter.rect(
+                visual_rect,
+                RADIUS_TAG,
+                bg_fill,
+                Stroke::new(1.0_f32, stroke_color),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         let mut current_x = visual_rect.left() + 8.0;
         let center_y = visual_rect.center().y;

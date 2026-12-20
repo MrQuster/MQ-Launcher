@@ -77,23 +77,34 @@ pub fn button_primary(
     );
     let hover_t = anim.hover_t;
     let visual_rect = anim.transform_rect(rect);
-    let bg_rgb = crate::theme::blend_color(
-        base_rgb,
-        hover_rgb,
-        (hover_t + 0.30 * anim.press_t).min(1.0),
-    );
-    let bg_rgb = if anim.press_t > 0.5 {
-        crate::theme::blend_color(bg_rgb, active_rgb, anim.press_t)
+    let (bg_color, fg_color) = if style.refraction_border {
+        let tint_rgb = crate::theme::blend_color(
+            tokens.accent,
+            tokens.accent_hover,
+            (hover_t + 0.30 * anim.press_t).min(1.0),
+        );
+        let tint_alpha = (0.46 + 0.10 * hover_t + 0.08 * anim.press_t).clamp(0.42, 0.68);
+        let bg_col = crate::theme_styles::with_alpha(tint_rgb, tint_alpha);
+        let approx_over_dark = crate::theme::blend_color(tokens.bg_app, tint_rgb, tint_alpha);
+        let fg_col = contrast_fg_for_bg(tokens.text, approx_over_dark);
+        (bg_col, fg_col)
     } else {
-        bg_rgb
+        let bg_rgb = crate::theme::blend_color(
+            base_rgb,
+            hover_rgb,
+            (hover_t + 0.30 * anim.press_t).min(1.0),
+        );
+        let bg_rgb = if anim.press_t > 0.5 {
+            crate::theme::blend_color(bg_rgb, active_rgb, anim.press_t)
+        } else {
+            bg_rgb
+        };
+        let bg_alpha = style.surface_alpha.max(0.84);
+        (
+            crate::theme_styles::with_alpha(bg_rgb, bg_alpha),
+            contrast_fg_for_bg(tokens.text, bg_rgb),
+        )
     };
-    let bg_alpha = if style.refraction_border {
-        (style.surface_alpha + 0.16 + 0.08 * hover_t).clamp(0.55, 0.94)
-    } else {
-        style.surface_alpha.max(0.84)
-    };
-    let bg_color = crate::theme_styles::with_alpha(bg_rgb, bg_alpha);
-    let fg_color = contrast_fg_for_bg(tokens.text, bg_rgb);
 
     let painter = ui.painter();
     let btn_radius = style.control_corner_radius(visual_rect.height(), RADIUS_BUTTON);
@@ -317,7 +328,11 @@ pub fn icon_button(ui: &mut Ui, tokens: &Tokens, icon: VectorIcon, tooltip: &str
     );
 
     let painter = ui.painter();
-    let btn_radius = style.control_corner_radius(visual_rect.height(), RADIUS_BUTTON);
+    let btn_radius = if style.refraction_border {
+        egui::CornerRadius::same(16)
+    } else {
+        style.control_corner_radius(visual_rect.height(), RADIUS_BUTTON)
+    };
     if style.refraction_border {
         paint_glass_surface_overlay(
             ui.ctx(),

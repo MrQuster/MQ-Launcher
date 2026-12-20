@@ -581,7 +581,7 @@ enum WorldsSubcommand {
 
 #[derive(Args, Debug)]
 struct UiSnapshotArgs {
-    /// Screen to snapshot (instances, detail-mods, shaders, catalog, accounts, settings-matte, settings-light, all).
+    /// Screen to snapshot (instances, detail-mods, shaders, catalog, accounts, settings-matte, settings-light, instances-glass, settings-glass, settings-glass-split, settings-glass-grid, instances-glass-map, instances-glass-ember, all).
     #[arg(long, default_value = "instances")]
     screen: String,
 
@@ -3431,10 +3431,29 @@ async fn build_snapshot_app(
         std::fs::create_dir_all(&demo_paths.config_dir)?;
 
         let mut config = AppConfig::default();
-        if screen == "settings-light" || screen == "07-settings-light" {
-            config.theme.apply_preset(ThemePreset::LightClean);
-        } else {
-            config.theme.apply_preset(ThemePreset::MatteDark);
+        match screen {
+            "settings-light" | "07-settings-light" => {
+                config.theme.apply_preset(ThemePreset::LightClean);
+            }
+            "instances-glass" | "settings-glass" | "settings-glass-split" => {
+                config.theme.apply_preset(ThemePreset::LiquidGlass);
+                config.theme.liquid_glass.backdrop = mq_core::LiquidGlassBackdrop::Silk;
+            }
+            "settings-glass-grid" => {
+                config.theme.apply_preset(ThemePreset::LiquidGlass);
+                config.theme.liquid_glass.backdrop = mq_core::LiquidGlassBackdrop::Grid;
+            }
+            "instances-glass-map" => {
+                config.theme.apply_preset(ThemePreset::LiquidGlass);
+                config.theme.liquid_glass.backdrop = mq_core::LiquidGlassBackdrop::Map;
+            }
+            "instances-glass-ember" => {
+                config.theme.apply_preset(ThemePreset::LiquidGlass);
+                config.theme.liquid_glass.backdrop = mq_core::LiquidGlassBackdrop::Ember;
+            }
+            _ => {
+                config.theme.apply_preset(ThemePreset::MatteDark);
+            }
         }
 
         let mut state = UiState::new(demo_paths.clone(), config, pool)
@@ -3766,6 +3785,9 @@ async fn build_snapshot_app(
 
         let tab = match screen {
             "instances" | "01-instances" | "grid" => mq_ui::NavTab::Instances,
+            "instances-glass" | "instances-glass-map" | "instances-glass-ember" => {
+                mq_ui::NavTab::Instances
+            }
             "detail-mods" | "02-detail-mods" | "mods" | "detail" => mq_ui::NavTab::Instances,
             "shaders" | "03-shaders" | "detail-shaders" => mq_ui::NavTab::Instances,
             "catalog" | "04-catalog" => mq_ui::NavTab::Catalog,
@@ -3774,6 +3796,9 @@ async fn build_snapshot_app(
             "accounts" | "05-accounts" => mq_ui::NavTab::Accounts,
             "settings-matte" | "06-settings-matte" | "settings" => mq_ui::NavTab::Settings,
             "settings-light" | "07-settings-light" => mq_ui::NavTab::Settings,
+            "settings-glass" | "settings-glass-split" | "settings-glass-grid" => {
+                mq_ui::NavTab::Settings
+            }
             "downloads" => mq_ui::NavTab::Downloads,
             "perf" | "performance" => mq_ui::NavTab::Performance,
             _ => mq_ui::NavTab::Instances,
@@ -3785,6 +3810,9 @@ async fn build_snapshot_app(
 
         match screen {
             "instances" | "01-instances" | "grid" => {
+                instances_view.view_mode = mq_ui::InstanceViewMode::Grid;
+            }
+            "instances-glass" | "instances-glass-map" | "instances-glass-ember" => {
                 instances_view.view_mode = mq_ui::InstanceViewMode::Grid;
             }
             "detail-mods" | "02-detail-mods" | "mods" | "detail" => {
@@ -3803,6 +3831,14 @@ async fn build_snapshot_app(
             }
             "settings-light" | "07-settings-light" => {
                 settings_view.active_section = Some(mq_ui::SettingsSection::Customization);
+            }
+            "settings-glass" | "settings-glass-grid" => {
+                settings_view.active_section = Some(mq_ui::SettingsSection::Customization);
+            }
+            "settings-glass-split" => {
+                settings_view.active_section = Some(mq_ui::SettingsSection::Customization);
+                settings_view.glass_compare_mode = mq_ui::GlassCompareMode::Split;
+                settings_view.glass_split_frac = 0.5;
             }
             "settings-catalog" => {
                 settings_view.active_section = Some(mq_ui::SettingsSection::Catalog);
