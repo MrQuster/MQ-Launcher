@@ -113,6 +113,14 @@ Or download directly from Releases:
 > [!TIP]
 > Placing `portable.flag` next to `mq.exe` keeps all instances, settings, and cache self-contained beside the executable.
 
+### Arch Linux (x86_64), maintenance release 2.9.0-2
+
+Native system package with the December 28 fixes, a desktop entry and checksum verification. No Rust compiler or Cargo required.
+
+```bash
+bash -lc 'd=$(mktemp -d) && cd "$d" && b=https://github.com/MrQuster/MQ-Launcher/releases/download/v2.9.0-2 && p=mq-launcher-2.9.0-2-x86_64.pkg.tar.zst && curl -fLsS "$b/$p" -o "$p" && curl -fLsS "$b/SHA256SUMS" -o SHA256SUMS && sha256sum -c SHA256SUMS && sudo pacman -U "$p"'
+```
+
 ### Linux (x86_64)
 
 One-line installer with SHA-256 verification and desktop entry integration:

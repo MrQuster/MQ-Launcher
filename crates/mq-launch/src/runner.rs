@@ -27,6 +27,24 @@ impl Drop for ArgfileGuard {
     }
 }
 
+/// A Tokio JoinHandle detaches on drop. Keep readers bounded to their launch:
+/// otherwise an inherited stdout/stderr handle retains account secrets forever.
+struct LogReaderGuard(tokio::task::JoinHandle<()>);
+impl Drop for LogReaderGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+impl LogReaderGuard {
+    async fn drain(mut self, label: &str, timeout: Duration) {
+        if tokio::time::timeout(timeout, &mut self.0).await.is_err() {
+            tracing::debug!("{label} log drain timed out after game exit");
+            self.0.abort();
+            let _ = (&mut self.0).await;
+        }
+    }
+}
+
 fn resolve_java_major_for_command(program: &Path, args: &[String]) -> Option<u32> {
     let java_path: PathBuf = if crate::command::is_java_launcher_binary(program) {
         program.to_path_buf()
@@ -151,6 +169,18 @@ pub async fn spawn_and_stream_game_with_pid(
         ))
     })?;
 
+    // Capture a durable process identity before the PID is published to UI
+    // stop/cancel paths. Holding only an integer could target a recycled PID.
+    #[cfg(target_os = "linux")]
+    let owned_game = child
+        .id()
+        .and_then(|pid| match LinuxGameRegistration::register(pid) {
+            Ok(registration) => Some(registration),
+            Err(error) => {
+                tracing::warn!("cannot register game PID {pid} for safe termination: {error}");
+                None
+            }
+        });
     if let (Some(tx), Some(pid)) = (pid_tx, child.id()) {
         let _ = tx.send(pid);
     }
@@ -163,9 +193,9 @@ pub async fn spawn_and_stream_game_with_pid(
         let inst = instance_slug.clone();
         let sec = Arc::clone(&shared_secrets);
         let bus = event_bus.clone();
-        tokio::spawn(async move {
+        LogReaderGuard(tokio::spawn(async move {
             stream_log_lines(reader, inst, sec, bus).await;
-        })
+        }))
     });
 
     let stderr_task = child.stderr.take().map(|stderr| {
@@ -173,9 +203,9 @@ pub async fn spawn_and_stream_game_with_pid(
         let inst = instance_slug;
         let sec = Arc::clone(&shared_secrets);
         let bus = event_bus;
-        tokio::spawn(async move {
+        LogReaderGuard(tokio::spawn(async move {
             stream_log_lines(reader, inst, sec, bus).await;
-        })
+        }))
     });
 
     let status = child.wait().await.map_err(|err| {
@@ -185,25 +215,59 @@ pub async fn spawn_and_stream_game_with_pid(
         ))
     })?;
 
+    // Once wait has reaped the game, no new stop request may select this PID.
+    #[cfg(target_os = "linux")]
+    drop(owned_game);
+
     // Bound log drain after child exit so inherited pipe handles on Windows cannot hang indefinitely.
-    if let Some(handle) = stdout_task {
-        if tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .is_err()
-        {
-            tracing::debug!("stdout log drain timed out after game exit");
+    // Drain in parallel and explicitly abort on timeout; a dropped JoinHandle detaches.
+    let stdout_drain = async {
+        if let Some(handle) = stdout_task {
+            handle.drain("stdout", Duration::from_secs(2)).await;
         }
-    }
-    if let Some(handle) = stderr_task {
-        if tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .is_err()
-        {
-            tracing::debug!("stderr log drain timed out after game exit");
+    };
+    let stderr_drain = async {
+        if let Some(handle) = stderr_task {
+            handle.drain("stderr", Duration::from_secs(2)).await;
         }
-    }
+    };
+    tokio::join!(stdout_drain, stderr_drain);
 
     Ok(status)
+}
+
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+
+/// Read one newline-delimited record using bounded memory. Discard oversized
+/// records completely, rather than outputting an unredacted partial secret.
+async fn read_capped_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut oversized = false;
+    let mut saw_input = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(saw_input.then_some(oversized));
+        }
+        saw_input = true;
+        let newline = available.iter().position(|b| *b == b'\n');
+        let consumed = newline.map_or(available.len(), |index| index + 1);
+        if !oversized {
+            if buf.len().saturating_add(consumed) > MAX_LOG_LINE_BYTES {
+                buf.clear();
+                oversized = true;
+            } else {
+                buf.extend_from_slice(&available[..consumed]);
+            }
+        }
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(Some(oversized));
+        }
+    }
 }
 
 async fn stream_log_lines<R>(
@@ -217,27 +281,21 @@ async fn stream_log_lines<R>(
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let mut buf = Vec::with_capacity(256);
 
-    // Use `read_until(b'\n')` + lossy UTF-8 decoding instead of `lines()` so non-UTF-8 bytes
-    // (e.g. Windows CP1251/CP866 native/JVM output) never abort log streaming or stall pipes.
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
-                }
-                let raw_line = String::from_utf8_lossy(&buf);
-                let redacted = redact_text(&raw_line, &secret_refs);
-                let level = GameLogLevel::from_line(&redacted);
-                let mut entry = GameLogEntry::from_raw_line(instance_id.clone(), redacted);
-                entry.level = level;
-
-                if let Some(ref bus) = event_bus {
-                    bus.publish(Event::GameLog(entry));
-                }
+    // Lossy decoding preserves logs with invalid UTF-8 (e.g. Windows CP1251).
+    while let Ok(Some(oversized)) = read_capped_line(&mut reader, &mut buf).await {
+        let redacted = if oversized {
+            "[Oversized JVM log line omitted]".to_owned()
+        } else {
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
             }
-            Err(_) => break,
+            redact_text(&String::from_utf8_lossy(&buf), &secret_refs)
+        };
+        let level = GameLogLevel::from_line(&redacted);
+        let mut entry = GameLogEntry::from_raw_line(instance_id.clone(), redacted);
+        entry.level = level;
+        if let Some(ref bus) = event_bus {
+            bus.publish(Event::GameLog(entry));
         }
     }
 }
@@ -257,112 +315,421 @@ pub fn exit_status_code(status: &ExitStatus) -> i32 {
     -1
 }
 
-/// Terminates a game process and all of its descendant child processes.
-/// On Windows, executes `taskkill /F /T /PID <pid>` with `CREATE_NO_WINDOW` and falls back to
-/// Win32 `TerminateProcess` if `taskkill` is unavailable or fails.
-/// On Unix, collects descendant PIDs from `/proc` and terminates the tree via SIGKILL.
-pub fn kill_process_tree(pid: u32) -> Result<(), std::io::Error> {
+/// Reject zero, init, out-of-range/signed-overflow IDs, and our own launcher PID.
+/// Unix signals must never target a process group or the launcher itself.
+fn validate_game_pid(pid: u32) -> std::io::Result<()> {
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid game process ID",
+        ));
+    }
+    Ok(())
+}
+
+/// Request termination of a game process and its currently discovered descendants.
+/// Already exited processes are benign. A failed signal or incomplete tree scan
+/// is reported to the caller rather than pretending the game stopped.
+pub fn kill_process_tree(pid: u32) -> std::io::Result<()> {
+    validate_game_pid(pid)?;
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let taskkill_ok = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !taskkill_ok {
-            terminate_windows_pid_fallback(pid);
-        }
-        Ok(())
+        terminate_windows_tree(pid)
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        let mut pids = collect_descendant_pids(pid);
-        pids.push(pid);
-        for target in pids {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", &target.to_string()])
-                .output();
-        }
-        Ok(())
+        terminate_registered_linux_tree(pid)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use rustix::process::{kill_process, Pid, Signal};
+        // Other Unix systems do not expose Linux pidfds or /proc. Do not
+        // report a complete descendant shutdown when only the root is known.
+        let target = Pid::from_raw(pid as i32).expect("validated positive PID");
+        unix_termination_result(kill_process(target, Signal::KILL))?;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "root game termination requested, descendant termination not confirmed",
+        ))
     }
 }
 
+#[cfg(unix)]
+fn unix_termination_result(result: rustix::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(std::io::Error::from_raw_os_error(error.raw_os_error())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LinuxProcIdentity {
+    pid: u32,
+    parent: u32,
+    start_time: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_identity(pid: u32) -> std::io::Result<LinuxProcIdentity> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid process stat");
+    let end_comm = stat.rfind(')').ok_or_else(invalid)?;
+    // stat fields 3 (state), 4 (ppid), and 22 (starttime).
+    let mut fields = stat[end_comm + 1..].split_whitespace();
+    fields.next().ok_or_else(invalid)?;
+    let parent = fields
+        .next()
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    let start_time = fields
+        .nth(17)
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    Ok(LinuxProcIdentity {
+        pid,
+        parent,
+        start_time,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn current_linux_identity(identity: LinuxProcIdentity) -> std::io::Result<bool> {
+    match linux_proc_identity(identity.pid) {
+        Ok(actual) => Ok(actual == identity),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxGameIdentity {
+    proc: LinuxProcIdentity,
+    fd: rustix::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+type LinuxGameRegistry = std::sync::Mutex<std::collections::HashMap<u32, Arc<LinuxGameIdentity>>>;
+#[cfg(target_os = "linux")]
+static LINUX_GAMES: std::sync::LazyLock<LinuxGameRegistry> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(target_os = "linux")]
+struct LinuxGameRegistration(Arc<LinuxGameIdentity>);
+
+#[cfg(target_os = "linux")]
+impl LinuxGameRegistration {
+    fn register(pid: u32) -> std::io::Result<Self> {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        validate_game_pid(pid)?;
+        let proc = linux_proc_identity(pid)?;
+        if proc.parent != std::process::id() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "game PID is not an owned child of this launcher",
+            ));
+        }
+        let fd = pidfd_open(
+            Pid::from_raw(pid as i32).expect("validated PID"),
+            PidfdFlags::empty(),
+        )
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        if !current_linux_identity(proc)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "game exited during process registration",
+            ));
+        }
+        let identity = Arc::new(LinuxGameIdentity { proc, fd });
+        LINUX_GAMES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(pid, Arc::clone(&identity));
+        Ok(Self(identity))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxGameRegistration {
+    fn drop(&mut self) {
+        let mut games = LINUX_GAMES.lock().unwrap_or_else(|err| err.into_inner());
+        // Don't remove a newer registration if a PID was recycled.
+        if games
+            .get(&self.0.proc.pid)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.0))
+        {
+            games.remove(&self.0.proc.pid);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_registered_linux_tree(pid: u32) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    use rustix::process::{
+        pidfd_open, pidfd_send_signal, test_kill_process, Pid, PidfdFlags, Signal,
+    };
+    let game = LINUX_GAMES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&pid)
+        .cloned();
+    let Some(game) = game else {
+        // No current owned-game registration means no signal is ever sent.
+        // Probe existence only, so a stale PID for an already exited game is benign.
+        return match test_kill_process(Pid::from_raw(pid as i32).expect("validated PID")) {
+            Err(Errno::SRCH) => Ok(()),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PID is not a registered running game of this launcher",
+            )),
+        };
+    };
+    if !current_linux_identity(game.proc)? {
+        return Ok(());
+    }
+
+    let (descendants, mut first_error) = match collect_descendant_pids(pid) {
+        Ok(descendants) => (descendants, None),
+        Err(error) => (
+            Vec::new(),
+            Some(std::io::Error::new(
+                error.kind(),
+                format!("could not enumerate game descendants: {error}"),
+            )),
+        ),
+    };
+    // The numeric root might have been recycled during the /proc snapshot.
+    // Do not signal any discovered descendants unless the original root remains.
+    if !current_linux_identity(game.proc)? {
+        return Ok(());
+    }
+    if descendants
+        .iter()
+        .any(|child| validate_game_pid(child.pid).is_err())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid or launcher-owned process in game process tree",
+        ));
+    }
+
+    for child in descendants {
+        // Open a durable handle and re-check snapshot parent and start time before
+        // signalling. A recycled or reparented PID is never targeted blindly.
+        let result = (|| -> std::io::Result<()> {
+            let fd = match pidfd_open(
+                Pid::from_raw(child.pid as i32).expect("validated PID"),
+                PidfdFlags::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::SRCH) => return Ok(()),
+                Err(error) => return Err(std::io::Error::from_raw_os_error(error.raw_os_error())),
+            };
+            match linux_proc_identity(child.pid) {
+                Ok(current) if current == child => {
+                    unix_termination_result(pidfd_send_signal(&fd, Signal::KILL))
+                }
+                Ok(current) if current.start_time != child.start_time => Ok(()), // old child already exited
+                Ok(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "game descendant changed parent; not signalled",
+                )),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        })();
+        if let Err(error) = result {
+            if first_error.is_none() {
+                first_error = Some(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to terminate game PID {}: {error}", child.pid),
+                ));
+            }
+        }
+    }
+    // Root is always targeted through its original pidfd, never by number.
+    if let Err(error) = unix_termination_result(pidfd_send_signal(&game.fd, Signal::KILL)) {
+        if first_error.is_none() {
+            first_error = Some(std::io::Error::new(
+                error.kind(),
+                format!("failed to terminate game PID {pid}: {error}"),
+            ));
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 #[cfg(target_os = "windows")]
-fn terminate_windows_pid_fallback(pid: u32) {
+fn terminate_windows_tree(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
     type Handle = *mut std::ffi::c_void;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
         fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn CloseHandle(object: Handle) -> i32;
     }
 
-    // SAFETY: Win32 kernel32 APIs called with valid POD arguments and checked non-null handle.
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            let _ = TerminateProcess(handle, 1);
-            let _ = CloseHandle(handle);
-        }
+    // Keep a handle open for the entire operation, so the Windows process ID
+    // cannot be recycled while taskkill/fallback is targeting the game.
+    // SAFETY: OpenProcess receives a validated PID and defined Win32 flags.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        // A positive, previously validated PID that no longer names a process.
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            Ok(())
+        } else {
+            Err(error)
+        };
     }
-}
-
-#[cfg(unix)]
-fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
-    let mut children_map: std::collections::HashMap<u32, Vec<u32>> =
-        std::collections::HashMap::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(pid_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(child_pid) = pid_str.parse::<u32>() else {
-                continue;
-            };
-            let stat_path = entry.path().join("stat");
-            if let Ok(stat) = fs::read_to_string(stat_path) {
-                if let Some(rparen) = stat.rfind(')') {
-                    let rest = &stat[rparen + 1..];
-                    let mut fields = rest.split_whitespace();
-                    let _state = fields.next();
-                    if let Some(ppid_str) = fields.next() {
-                        if let Ok(ppid) = ppid_str.parse::<u32>() {
-                            children_map.entry(ppid).or_default().push(child_pid);
-                        }
-                    }
-                }
+    struct ProcessHandle(Handle);
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            // SAFETY: This guard owns the non-null process handle exactly once.
+            unsafe {
+                CloseHandle(self.0);
             }
         }
     }
+    let handle = ProcessHandle(handle);
+    let exited = || -> std::io::Result<bool> {
+        // SAFETY: The guard retains a valid SYNCHRONIZE process handle.
+        match unsafe { WaitForSingleObject(handle.0, 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    if exited()? {
+        return Ok(());
+    }
 
+    let taskkill_error = match std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+    {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => std::io::Error::other(format!("taskkill failed: {status}")),
+        Err(error) => error,
+    };
+    // If taskkill attempted and failed, we cannot claim that descendants were
+    // terminated. A concurrent root exit may still be reported as partial.
+    if exited()? {
+        return Err(std::io::Error::other(format!(
+            "{taskkill_error}; root game has exited, descendant termination not confirmed"
+        )));
+    }
+    // SAFETY: The guard owns a valid PROCESS_TERMINATE handle.
+    if unsafe { TerminateProcess(handle.0, 1) } != 0 {
+        return Err(std::io::Error::other(format!(
+            "{taskkill_error}; root game termination requested, descendant termination not confirmed"
+        )));
+    }
+    let error = std::io::Error::last_os_error();
+    if exited()? {
+        Err(std::io::Error::other(format!(
+            "{taskkill_error}; root game has exited, descendant termination not confirmed"
+        )))
+    } else {
+        Err(std::io::Error::new(
+            error.kind(),
+            format!("{taskkill_error}; direct game termination failed: {error}"),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_descendant_pids(root_pid: u32) -> std::io::Result<Vec<LinuxProcIdentity>> {
+    let mut children_map: std::collections::HashMap<u32, Vec<LinuxProcIdentity>> =
+        std::collections::HashMap::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(child_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        // Unrelated processes may disappear or be hidden by /proc permissions.
+        if let Ok(child) = linux_proc_identity(child_pid) {
+            children_map.entry(child.parent).or_default().push(child);
+        }
+    }
     let mut result = Vec::new();
+    let mut visited = std::collections::HashSet::from([root_pid]);
     let mut stack = vec![root_pid];
     while let Some(curr) = stack.pop() {
         if let Some(kids) = children_map.get(&curr) {
             for &kid in kids {
-                result.push(kid);
-                stack.push(kid);
+                if visited.insert(kid.pid) {
+                    result.push(kid);
+                    stack.push(kid.pid);
+                }
             }
         }
     }
+    // Signal deepest descendants first; root is signalled separately.
     result.reverse();
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_invalid_process_ids_before_any_signal() {
+        for pid in [0, 1, std::process::id(), i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(
+                kill_process_tree(pid).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_unregistered_live_pid_without_signalling_it() {
+        let mut unrelated = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let result = kill_process_tree(unrelated.id());
+        let remained_running = unrelated.try_wait().unwrap().is_none();
+        // This test owns the subprocess and cleans it up through its Child handle.
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        assert!(remained_running);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_signal_result_only_treats_no_such_process_as_benign() {
+        use rustix::io::Errno;
+        assert!(unix_termination_result(Ok(())).is_ok());
+        assert!(unix_termination_result(Err(Errno::SRCH)).is_ok());
+        let denied = unix_termination_result(Err(Errno::PERM)).unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(Errno::PERM.raw_os_error()));
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    }
 
     #[tokio::test]
     async fn stream_log_lines_handles_windows_crlf_and_non_utf8_cp1251_without_stopping() {
@@ -403,6 +770,62 @@ mod tests {
         assert!(lines[1].contains("[REDACTED]"));
         assert!(!lines[1].ends_with('\r'));
         assert_eq!(lines[2], "[WARN] Third line survives");
+    }
+
+    #[tokio::test]
+    async fn oversized_line_is_discarded_and_next_line_redacted() {
+        let bus = EventBus::with_capacity(16);
+        let mut payload = vec![b'x'; MAX_LOG_LINE_BYTES - 5];
+        payload.extend_from_slice(b"private_test_secret");
+        payload.extend_from_slice(&vec![b'x'; MAX_LOG_LINE_BYTES * 4]);
+        payload.extend_from_slice(b"\n[INFO] following private_test_secret\n");
+        stream_log_lines(
+            BufReader::with_capacity(37, std::io::Cursor::new(payload)),
+            "test".into(),
+            Arc::new(vec!["private_test_secret".into()]),
+            Some(bus.clone()),
+        )
+        .await;
+        let lines: Vec<String> = bus
+            .drain_all()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::GameLog(entry) => Some(entry.line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "[Oversized JVM log line omitted]",
+                "[INFO] following [REDACTED]"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn log_drain_timeout_aborts_detached_reader() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let guard = LogReaderGuard(tokio::spawn(async move {
+            let _notify = NotifyOnDrop(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        started_rx.await.unwrap();
+        guard.drain("test", Duration::from_millis(10)).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .unwrap()
+            .is_ok());
     }
 
     #[test]

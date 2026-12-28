@@ -838,22 +838,32 @@ pub type SharedWatcher = Arc<parking_lot::Mutex<BlockedDownloadsWatcher>>;
 pub fn poll_watcher(
     watcher: &SharedWatcher,
     dropped: &[PathBuf],
-) -> (Vec<BlockedDownload>, Vec<String>) {
+) -> (Vec<BlockedDownload>, Vec<String>, Option<String>) {
     let mut w = watcher.lock();
-    let mut done: Vec<PathBuf> = Vec::new();
+    let completed_before: std::collections::BTreeSet<_> =
+        w.completed_downloads().keys().cloned().collect();
+    let mut error = None;
     for p in dropped {
-        if let Ok(Some(dest)) = w.ingest_dropped_file(p) {
-            done.push(dest);
+        match w.ingest_dropped_file(p) {
+            Ok(_) => {}
+            Err(e) => {
+                error.get_or_insert_with(|| format!("Не удалось принять файл: {e}"));
+            }
         }
     }
-    if let Ok(mut found) = w.poll_once() {
-        done.append(&mut found);
+    match w.poll_once() {
+        Ok(_) => {}
+        Err(e) => {
+            error.get_or_insert_with(|| format!("Не удалось проверить папку загрузок: {e}"));
+        }
     }
-    let names = done
+    let names = w
+        .completed_downloads()
         .iter()
-        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .filter(|(id, _)| !completed_before.contains(*id))
+        .filter_map(|(_, p)| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
         .collect();
-    (w.pending_downloads().to_vec(), names)
+    (w.pending_downloads().to_vec(), names, error)
 }
 
 #[cfg(test)]

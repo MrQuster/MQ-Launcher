@@ -350,8 +350,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_ipc_paths_include_flatpak_and_snap_and_failed_handshake_clears_connected() {
-        use std::os::unix::net::UnixListener;
-
         let paths = unix_ipc_candidate_paths(Some("/run/user/1000"), 3);
         assert_eq!(
             paths,
@@ -363,18 +361,11 @@ mod tests {
             ]
         );
 
-        let tmp = tempfile::tempdir().unwrap();
-        let sock_path = tmp.path().join("discord-ipc-0");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let srv = std::thread::spawn(move || {
-            if let Ok((mut conn, _)) = listener.accept() {
-                // Reply with invalid opcode (0 instead of 1) to force handshake failure.
-                let _ = conn.write_all(&[0, 0, 0, 0, 0, 0, 0, 0]);
-            }
-        });
-
-        let stream = UnixStream::connect(&sock_path).unwrap();
+        // Exercise exactly the same UnixStream handshake without binding a
+        // socket pathname or contacting a live Discord process. A connected
+        // pair also works in CI sandboxes that disallow listening sockets.
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&[0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert!(DiscordRpcClient::connect_unix_stream(stream).is_none());
-        let _ = srv.join();
     }
 }

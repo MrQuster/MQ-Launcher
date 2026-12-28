@@ -52,6 +52,7 @@ fn project_window(ctx: &Context, state: &mut UiState) {
     let tokens = Tokens::active(ctx);
     let mut close = false;
     let mut install_hit = false;
+    let mut retry_project = false;
     let mut modpack_version: Option<usize> = None;
     let mut open = true;
 
@@ -84,6 +85,9 @@ fn project_window(ctx: &Context, state: &mut UiState) {
             }
             if let Some(err) = &state.project.error {
                 ui.label(RichText::new(err).color(tokens.danger));
+                if secondary_glass_button(ui, None, "Повторить").clicked() {
+                    retry_project = true;
+                }
                 return;
             }
 
@@ -145,6 +149,9 @@ fn project_window(ctx: &Context, state: &mut UiState) {
 
     if !open {
         close = true;
+    }
+    if retry_project && !close {
+        state.open_project(hit.clone());
     }
     if let Some(i) = modpack_version {
         if let Some(v) = state
@@ -232,6 +239,7 @@ fn install_window(ctx: &Context, state: &mut UiState) {
     let tokens = Tokens::active(ctx);
     let mut cancel = false;
     let mut confirm = false;
+    let mut retry = false;
     let mut new_target = None;
     let mut toggled: Option<String> = None;
     let instances: Vec<_> = state
@@ -348,6 +356,10 @@ fn install_window(ctx: &Context, state: &mut UiState) {
             }
             if let Some(err) = &d.error {
                 ui.label(RichText::new(err).color(tokens.danger));
+                if secondary_glass_button(ui, None, "Повторить проверку").clicked()
+                {
+                    retry = true;
+                }
             }
 
             if let Some(p) = &d.preview {
@@ -461,7 +473,15 @@ fn install_window(ctx: &Context, state: &mut UiState) {
             }
 
             ui.add_space(12.0);
-            let btn_label = if d.is_batch() {
+            let manual_only = d.plan.as_ref().is_some_and(|p| {
+                !p.blocked_downloads.is_empty()
+                    && p.downloads
+                        .iter()
+                        .all(mq_mods::ResolvedModDownload::is_download_blocked)
+            });
+            let btn_label = if manual_only {
+                "Скачать вручную"
+            } else if d.is_batch() {
                 "Установить все"
             } else {
                 "Установить"
@@ -492,10 +512,12 @@ fn install_window(ctx: &Context, state: &mut UiState) {
     if let Some(id) = new_target {
         state.set_install_target(id);
     }
-    if confirm {
-        state.confirm_install();
-    } else if cancel {
+    if cancel {
         state.install = None;
+    } else if retry && !state.install.as_ref().is_some_and(|d| d.loading) {
+        state.replan_install();
+    } else if confirm {
+        state.confirm_install();
     }
 }
 
@@ -591,9 +613,10 @@ fn manual_window(ctx: &Context, state: &mut UiState) {
         .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
     if state.manual.open && (due || !dropped.is_empty()) {
         state.manual.last_poll = Some(std::time::Instant::now());
-        let _ = state
-            .cmd_sender
-            .send(UiWorkerCommand::PollManual { dropped });
+        let _ = state.cmd_sender.send(UiWorkerCommand::PollManual {
+            generation: state.manual_generation,
+            dropped,
+        });
     }
     ctx.request_repaint_after(std::time::Duration::from_secs(2));
 }

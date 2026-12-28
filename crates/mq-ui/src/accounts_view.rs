@@ -412,10 +412,30 @@ impl AccountsView {
                                                 ))
                                                 .clicked()
                                                 {
-                                                    let _ = state
-                                                        .accounts
-                                                        .remove_account(&acc.id.to_string());
-                                                    let _ = state.accounts.save(&state.paths);
+                                                    if state
+                                                        .commit_account_change(|staged| {
+                                                            if staged
+                                                                .remove_account(&acc.id.to_string())
+                                                            {
+                                                                Ok(())
+                                                            } else {
+                                                                Err(mq_core::MqError::Auth(
+                                                                    "Account not found".into(),
+                                                                ))
+                                                            }
+                                                        })
+                                                        .is_err()
+                                                    {
+                                                        state.status_message = Some((
+                                                            tr_acc(
+                                                                is_en,
+                                                                "Не удалось удалить аккаунт",
+                                                                "Could not delete account",
+                                                            )
+                                                            .to_owned(),
+                                                            true,
+                                                        ));
+                                                    }
                                                 }
                                                 if primary_emerald_button(
                                                     ui,
@@ -424,10 +444,24 @@ impl AccountsView {
                                                 )
                                                 .clicked()
                                                 {
-                                                    let _ = state
-                                                        .accounts
-                                                        .select_account(&acc.id.to_string());
-                                                    let _ = state.accounts.save(&state.paths);
+                                                    if state
+                                                        .commit_account_change(|staged| {
+                                                            staged
+                                                                .select_account(&acc.id.to_string())
+                                                                .map(|_| ())
+                                                        })
+                                                        .is_err()
+                                                    {
+                                                        state.status_message = Some((
+                                                            tr_acc(
+                                                                is_en,
+                                                                "Не удалось выбрать аккаунт",
+                                                                "Could not select account",
+                                                            )
+                                                            .to_owned(),
+                                                            true,
+                                                        ));
+                                                    }
                                                 }
                                             },
                                         );
@@ -592,8 +626,10 @@ impl AccountsView {
                             }
                         }
                         let uname = profile.username.clone();
-                        state.accounts.upsert_account(profile, true);
-                        match state.accounts.save(&state.paths) {
+                        match state.commit_account_change(|staged| {
+                            staged.upsert_account(profile, true);
+                            Ok(())
+                        }) {
                             Ok(()) => {
                                 state.status_message = Some((
                                     if is_en {
@@ -788,16 +824,32 @@ impl AccountsView {
         {
             match create_offline_account(clean_nick) {
                 Ok(profile) => {
-                    state.accounts.upsert_account(profile, true);
-                    let _ = state.accounts.save(&state.paths);
-                    state.status_message = Some((
-                        if is_en {
-                            format!("Offline profile '{clean_nick}' added and selected")
-                        } else {
-                            format!("Оффлайн-профиль '{clean_nick}' добавлен и выбран")
-                        },
-                        false,
-                    ));
+                    if state
+                        .commit_account_change(|staged| {
+                            staged.upsert_account(profile, true);
+                            Ok(())
+                        })
+                        .is_ok()
+                    {
+                        state.status_message = Some((
+                            if is_en {
+                                format!("Offline profile '{clean_nick}' added and selected")
+                            } else {
+                                format!("Оффлайн-профиль '{clean_nick}' добавлен и выбран")
+                            },
+                            false,
+                        ));
+                    } else {
+                        state.status_message = Some((
+                            tr_acc(
+                                is_en,
+                                "Не удалось сохранить профиль",
+                                "Could not save profile",
+                            )
+                            .to_owned(),
+                            true,
+                        ));
+                    }
                 }
                 Err(e) => {
                     state.status_message = Some((
@@ -1111,6 +1163,8 @@ impl AccountsView {
         }
         if state.msa_login_done.take().is_some() {
             self.msa_waiting_login = false;
+            self.msa_user_code = None;
+            self.msa_verification_uri = None;
         }
 
         let has_client_id = state.config.effective_ms_client_id().is_some();
@@ -1183,6 +1237,7 @@ impl AccountsView {
                     if secondary_glass_button(ui, None, tr_acc(is_en, "Отмена", "Cancel")).clicked()
                     {
                         self.msa_cancel_flag.store(true, Ordering::SeqCst);
+                        state.cancel_msa_login();
                         self.msa_waiting_login = false;
                         self.msa_user_code = None;
                         self.msa_verification_uri = None;
@@ -1211,6 +1266,7 @@ impl AccountsView {
                     if secondary_glass_button(ui, None, tr_acc(is_en, "Отмена", "Cancel")).clicked()
                     {
                         self.msa_cancel_flag.store(true, Ordering::SeqCst);
+                        state.cancel_msa_login();
                         self.msa_waiting_login = false;
                     }
                 });
@@ -1228,84 +1284,43 @@ impl AccountsView {
                     self.msa_waiting_login = true;
                     self.msa_user_code = None;
                     self.msa_verification_uri = None;
-                    state.msa_device_code = None;
-                    state.msa_login_done = None;
+                    let attempt = state.begin_msa_login();
                     let cancel_flag = Arc::new(AtomicBool::new(false));
                     self.msa_cancel_flag = cancel_flag.clone();
                     let client_id_owned = client_id;
-                    let paths_clone = state.paths.clone();
                     let resp_tx = state.resp_sender.clone();
 
                     let handle = tokio::runtime::Handle::current();
                     std::thread::spawn(move || {
                         handle.block_on(async move {
-                            let client = match mq_auth::MsaClient::new() {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    let _ = resp_tx.send(
-                                        crate::state::UiWorkerResponse::MsaLoginFinished(Err(
-                                            format!("Ошибка инициализации MSA: {e}"),
-                                        )),
-                                    );
-                                    return;
-                                }
-                            };
-                            let prompt = match client.start_device_code_flow(&client_id_owned).await
-                            {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    let _ = resp_tx.send(
-                                        crate::state::UiWorkerResponse::MsaLoginFinished(Err(
-                                            format!("Ошибка Device Code: {e}"),
-                                        )),
-                                    );
-                                    return;
-                                }
-                            };
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            let _ =
-                                resp_tx.send(crate::state::UiWorkerResponse::MsaDeviceCodeReady {
-                                    verification_uri: prompt.verification_uri.clone(),
-                                    user_code: prompt.user_code.clone(),
-                                });
-
-                            let outcome: Result<String, String> = match client
-                                .poll_and_complete_login(&client_id_owned, &prompt)
-                                .await
-                            {
-                                Ok(acc) => {
+                            let result = tokio::select! {
+                                result = async {
+                                    let client = mq_auth::MsaClient::new()
+                                        .map_err(|e| format!("Ошибка инициализации MSA: {e}"))?;
+                                    let prompt = client.start_device_code_flow(&client_id_owned).await
+                                        .map_err(|e| format!("Ошибка Device Code: {e}"))?;
                                     if cancel_flag.load(Ordering::SeqCst) {
-                                        return;
+                                        return Err("Вход Microsoft отменён".to_owned());
                                     }
-                                    let username = acc.username.clone();
-                                    match mq_auth::AccountStore::load_or_default(&paths_clone) {
-                                        Ok(mut store) => {
-                                            store.upsert_account(acc, true);
-                                            match store.save(&paths_clone) {
-                                                Ok(()) => Ok(username),
-                                                Err(e) => Err(format!(
-                                                    "Не удалось сохранить аккаунт: {e}"
-                                                )),
-                                            }
-                                        }
-                                        Err(e) => Err(format!(
-                                            "Не удалось загрузить хранилище аккаунтов: {e}"
-                                        )),
+                                    let _ = resp_tx.send(crate::state::UiWorkerResponse::MsaDeviceCodeReady {
+                                        attempt,
+                                        verification_uri: prompt.verification_uri.clone(),
+                                        user_code: prompt.user_code.clone(),
+                                    });
+                                    client.poll_and_complete_login(&client_id_owned, &prompt).await
+                                        .map(Box::new)
+                                        .map_err(|e| format!("Ошибка авторизации Microsoft: {e}"))
+                                } => result,
+                                () = async {
+                                    while !cancel_flag.load(Ordering::SeqCst) {
+                                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                                     }
-                                }
-                                Err(e) => {
-                                    if cancel_flag.load(Ordering::SeqCst) {
-                                        return;
-                                    }
-                                    Err(format!("Ошибка авторизации Microsoft: {e}"))
-                                }
+                                } => return,
                             };
                             if !cancel_flag.load(Ordering::SeqCst) {
-                                let _ = resp_tx.send(
-                                    crate::state::UiWorkerResponse::MsaLoginFinished(outcome),
-                                );
+                                let _ = resp_tx.send(crate::state::UiWorkerResponse::MsaLoginFinished {
+                                    attempt, result,
+                                });
                             }
                         });
                     });

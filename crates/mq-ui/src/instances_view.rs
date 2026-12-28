@@ -270,6 +270,9 @@ pub struct InstancesView {
     pub show_import_dialog: bool,
     pub import_file_path: String,
     pub import_name: String,
+    /// CurseForge zip packs require the catalog installer; complete native/Prism
+    /// export archives use the existing direct import path.
+    pub import_zip_as_modpack: bool,
     pub import_error: Option<String>,
     pub show_duplicate_dialog: bool,
     pub duplicate_name: String,
@@ -314,6 +317,7 @@ impl Default for InstancesView {
             show_import_dialog: false,
             import_file_path: String::new(),
             import_name: String::new(),
+            import_zip_as_modpack: true,
             import_error: None,
             show_duplicate_dialog: false,
             duplicate_name: String::new(),
@@ -528,6 +532,7 @@ impl InstancesView {
         if let Some(picked) = state.picked_import_path.take() {
             self.import_file_path =
                 crate::opener::strip_windows_verbatim_prefix(&picked.display().to_string());
+            self.import_zip_as_modpack = true;
             self.import_error = None;
             if !self.show_import_dialog {
                 self.show_import_dialog = true;
@@ -586,6 +591,7 @@ impl InstancesView {
             if let Some(p) = dropped_file {
                 self.import_file_path =
                     crate::opener::strip_windows_verbatim_prefix(&p.display().to_string());
+                self.import_zip_as_modpack = true;
                 self.import_error = None;
             }
 
@@ -660,6 +666,7 @@ impl InstancesView {
                             )
                             .changed()
                         {
+                            self.import_zip_as_modpack = true;
                             self.import_error = None;
                         }
                         if secondary_glass_button(ui, Some(VectorIcon::Folder), "Выбрать файл...")
@@ -669,6 +676,38 @@ impl InstancesView {
                         }
                     });
 
+                    let selected_path = crate::opener::clean_user_path(&self.import_file_path);
+                    if std::path::Path::new(&selected_path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Тип ZIP-архива:")
+                                .color(tokens.text_muted)
+                                .small(),
+                        );
+                        ui.radio_value(
+                            &mut self.import_zip_as_modpack,
+                            true,
+                            "CurseForge — сборка с загрузкой модов",
+                        );
+                        ui.radio_value(
+                            &mut self.import_zip_as_modpack,
+                            false,
+                            "MQ / Prism / MultiMC — готовый инстанс",
+                        );
+                        ui.label(
+                            RichText::new(if self.import_zip_as_modpack {
+                                "Проверим манифест и установим недостающие файлы сборки."
+                            } else {
+                                "Импортируются файлы, уже содержащиеся в архиве."
+                            })
+                            .color(tokens.text_muted)
+                            .small(),
+                        );
+                    }
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Имя инстанса (опционально):")
@@ -707,26 +746,41 @@ impl InstancesView {
                                 } else {
                                     Some(self.import_name.trim().to_owned())
                                 };
-                                let is_mrpack = path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("mrpack"));
-                                if is_mrpack {
-                                    self.show_import_dialog = false;
-                                    self.import_error = None;
-                                    state.import_local_pack_with_name(path.to_path_buf(), opt_name);
-                                } else {
-                                    let _ =
-                                        state.cmd_sender.send(UiWorkerCommand::ImportInstanceZip {
-                                            path: path.to_path_buf(),
-                                            custom_name: opt_name,
-                                        });
-                                    state.status_message = Some((
-                                        "Импорт инстанса из архива запущен...".to_string(),
-                                        false,
-                                    ));
-                                    self.show_import_dialog = false;
-                                    self.import_error = None;
+                                match archive_import_route(path, self.import_zip_as_modpack) {
+                                    Some(true) => {
+                                        self.show_import_dialog = false;
+                                        self.import_error = None;
+                                        state.import_local_pack_with_name(
+                                            path.to_path_buf(),
+                                            opt_name,
+                                        );
+                                    }
+                                    Some(false) => {
+                                        if state
+                                            .cmd_sender
+                                            .send(UiWorkerCommand::ImportInstanceZip {
+                                                path: path.to_path_buf(),
+                                                custom_name: opt_name,
+                                            })
+                                            .is_ok()
+                                        {
+                                            state.status_message = Some((
+                                                "Импорт инстанса из архива запущен...".to_string(),
+                                                false,
+                                            ));
+                                            self.show_import_dialog = false;
+                                            self.import_error = None;
+                                        } else {
+                                            self.import_error = Some(
+                                                "Служба импорта недоступна. Повторите попытку."
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        self.import_error =
+                                            Some("Поддерживаются только .mrpack и .zip.".into());
+                                    }
                                 }
                             }
                         }
@@ -1294,7 +1348,9 @@ impl InstancesView {
                     let is_running = state.running_instances.contains_key(&inst_id);
 
                     // 1. Error Card (if any installation/verification error occurred)
-                    let error_opt = if let Some(detailed) = state.detailed_install_error.clone() {
+                    let error_opt = if state.last_failed_install_instance.as_ref() != Some(&inst_id) {
+                        None
+                    } else if let Some(detailed) = state.detailed_install_error.clone() {
                         Some(detailed)
                     } else if let Some(err_str) = state.install_error.clone() {
                         Some(crate::install_types::InstallError::from_error_str(
@@ -1313,9 +1369,6 @@ impl InstancesView {
                         ) {
                             match action {
                                 crate::widgets::InstallErrorCardAction::Retry => {
-                                    state.install_error = None;
-                                    state.detailed_install_error = None;
-                                    state.installing_instance = Some(inst_id.clone());
                                     let _ = state.cmd_sender.send(UiWorkerCommand::InstallInstance {
                                         instance_id: inst_id.clone(),
                                     });
@@ -1474,38 +1527,17 @@ impl InstancesView {
                                                     .cmd_sender
                                                     .send(UiWorkerCommand::CancelDownload);
                                             }
-                                        } else if is_installed {
-                                            if primary_emerald_button(
-                                                ui,
-                                                Some(VectorIcon::Play),
-                                                "Играть",
-                                            )
-                                            .clicked()
-                                                && !state.is_launching
-                                            {
-                                                state.is_launching = true;
-                                                let _ = state.cmd_sender.send(
-                                                    UiWorkerCommand::LaunchInstance {
-                                                        instance_id: inst_id.clone(),
-                                                        dry_run: false,
-                                                    },
-                                                );
+                                        } else {
+                                            let (icon, label) = if is_installed {
+                                                (VectorIcon::Play, "Играть")
+                                            } else {
+                                                (VectorIcon::Download, "Скачать")
+                                            };
+                                            if ui.add_enabled_ui(instance_launch_available(state, &inst_id), |ui| {
+                                                primary_emerald_button(ui, Some(icon), label)
+                                            }).inner.on_disabled_hover_text("Дождитесь завершения текущей установки или запуска.").clicked() {
+                                                request_instance_launch(state, &inst_id, None);
                                             }
-                                        } else if primary_emerald_button(
-                                            ui,
-                                            Some(VectorIcon::Download),
-                                            "Скачать",
-                                        )
-                                        .clicked()
-                                            && !state.is_launching
-                                        {
-                                            state.is_launching = true;
-                                            let _ = state.cmd_sender.send(
-                                                UiWorkerCommand::LaunchInstance {
-                                                    instance_id: inst_id.clone(),
-                                                    dry_run: false,
-                                                },
-                                            );
                                         }
                                     },
                                 );
@@ -1528,6 +1560,8 @@ impl InstancesView {
                             &det_style,
                             &tokens,
                             |ui| {
+                            let clip_width = (ui.clip_rect().right() - ui.max_rect().left() - 8.0).max(1.0);
+                            ui.set_max_width(ui.available_width().min(clip_width));
                             let render_hero_button = |ui: &mut egui::Ui, state: &mut UiState| {
                                 if is_running {
                                     if hero_action_button(
@@ -1561,23 +1595,10 @@ impl InstancesView {
                                     } else {
                                         "Играть"
                                     };
-                                    if hero_action_button(
-                                        ui,
-                                        VectorIcon::Play,
-                                        btn_text,
-                                        ACCENT_EMERALD,
-                                    )
-                                    .clicked()
-                                        && !state.is_launching
-                                        && !is_running
-                                    {
-                                        state.is_launching = true;
-                                        let _ = state.cmd_sender.send(
-                                            UiWorkerCommand::LaunchInstance {
-                                                instance_id: inst_id.clone(),
-                                                dry_run: false,
-                                            },
-                                        );
+                                    if ui.add_enabled_ui(instance_launch_available(state, &inst_id), |ui| {
+                                        hero_action_button(ui, VectorIcon::Play, btn_text, ACCENT_EMERALD)
+                                    }).inner.on_disabled_hover_text("Дождитесь завершения текущей установки или запуска.").clicked() {
+                                        request_instance_launch(state, &inst_id, None);
                                     }
                                 } else {
                                     let btn_text = if state.is_launching {
@@ -1585,23 +1606,10 @@ impl InstancesView {
                                     } else {
                                         "Скачать и играть"
                                     };
-                                    if hero_action_button(
-                                        ui,
-                                        VectorIcon::Download,
-                                        btn_text,
-                                        ACCENT_EMERALD,
-                                    )
-                                    .clicked()
-                                        && !state.is_launching
-                                        && !is_running
-                                    {
-                                        state.is_launching = true;
-                                        let _ = state.cmd_sender.send(
-                                            UiWorkerCommand::LaunchInstance {
-                                                instance_id: inst_id.clone(),
-                                                dry_run: false,
-                                            },
-                                        );
+                                    if ui.add_enabled_ui(instance_launch_available(state, &inst_id), |ui| {
+                                        hero_action_button(ui, VectorIcon::Download, btn_text, ACCENT_EMERALD)
+                                    }).inner.on_disabled_hover_text("Дождитесь завершения текущей установки или запуска.").clicked() {
+                                        request_instance_launch(state, &inst_id, None);
                                     }
                                 }
                             };
@@ -1710,7 +1718,21 @@ impl InstancesView {
                                 }
 
                                 let can_maintain = !is_downloading && !is_running;
+                                // A nested add_enabled_ui scope can allocate its child outside
+                                // egui's current wrapping row. Measure the actual button and
+                                // wrap before creating that scope, including the card's padding.
+                                let wrap_maintenance = |ui: &mut Ui, label: &str| {
+                                    let label_width = ui.painter().layout_no_wrap(
+                                        label.to_owned(), FontId::proportional(14.0), tokens.text,
+                                    ).size().x;
+                                    let button_width = label_width + crate::theme::BUTTON_PADDING.x * 2.0 + 23.0;
+                                    let remaining = ui.available_rect_before_wrap().intersect(ui.clip_rect()).width();
+                                    if remaining < button_width + 6.0 {
+                                        ui.end_row();
+                                    }
+                                };
                                 if is_installed {
+                                    wrap_maintenance(ui, "Проверить");
                                     if ui
                                         .add_enabled_ui(can_maintain, |ui| {
                                             secondary_glass_button(
@@ -1731,6 +1753,7 @@ impl InstancesView {
                                             },
                                         );
                                     }
+                                    wrap_maintenance(ui, "Переустановить");
                                     if ui
                                         .add_enabled_ui(can_maintain, |ui| {
                                             secondary_glass_button(
@@ -2165,27 +2188,29 @@ impl InstancesView {
                             } else {
                                 "Играть"
                             };
-                            if primary_emerald_button(ui, Some(VectorIcon::Play), play_label)
+                            if ui
+                                .add_enabled_ui(instance_launch_available(state, &inst.id), |ui| {
+                                    primary_emerald_button(ui, Some(VectorIcon::Play), play_label)
+                                })
+                                .inner
+                                .on_disabled_hover_text(
+                                    "Дождитесь завершения текущей установки или запуска.",
+                                )
                                 .clicked()
-                                && !state.is_launching
                             {
-                                state.selected_instance_id = Some(inst.id.clone());
-                                state.is_launching = true;
-                                let _ = state.cmd_sender.send(UiWorkerCommand::LaunchInstance {
-                                    instance_id: inst.id.clone(),
-                                    dry_run: false,
-                                });
+                                request_instance_launch(state, &inst.id, None);
                             }
-                        } else if primary_emerald_button(ui, Some(VectorIcon::Download), "Скачать")
+                        } else if ui
+                            .add_enabled_ui(instance_launch_available(state, &inst.id), |ui| {
+                                primary_emerald_button(ui, Some(VectorIcon::Download), "Скачать")
+                            })
+                            .inner
+                            .on_disabled_hover_text(
+                                "Дождитесь завершения текущей установки или запуска.",
+                            )
                             .clicked()
-                            && !state.is_launching
                         {
-                            state.selected_instance_id = Some(inst.id.clone());
-                            state.is_launching = true;
-                            let _ = state.cmd_sender.send(UiWorkerCommand::LaunchInstance {
-                                instance_id: inst.id.clone(),
-                                dry_run: false,
-                            });
+                            request_instance_launch(state, &inst.id, None);
                         }
 
                         if secondary_glass_button(ui, Some(VectorIcon::Layers), "Моды").clicked()
@@ -2292,7 +2317,13 @@ impl InstancesView {
             .corner_radius(RADIUS_CARD)
             .inner_margin(egui::Margin::same(20));
 
-        let body_max_h = (screen.height() - 160.0).clamp(220.0, 520.0);
+        // The animated window has an outer safety scroll; its default 420pt
+        // content height otherwise clips the fixed Create/Cancel footer below
+        // the nested version picker, even on a standard 1180×740 window.
+        let modal_w = (screen.width() - 72.0).clamp(80.0, 480.0);
+        let modal_inner_h = (screen.height() - 130.0).clamp(90.0, 560.0);
+        let footer_h = if modal_w < 290.0 { 92.0 } else { 60.0 };
+        let body_max_h = (modal_inner_h - footer_h).max(30.0);
 
         fn modal_chip_pill(ui: &mut Ui, tokens: &Tokens, selected: bool, label: &str) -> bool {
             let fill = if selected {
@@ -2338,6 +2369,7 @@ impl InstancesView {
             .frame(modal_frame)
             .collapsible(false)
             .resizable(false)
+            .default_size([modal_w, modal_inner_h])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
         crate::animation::show_animated_modal_window(
             ui.ctx(),
@@ -2345,7 +2377,6 @@ impl InstancesView {
             &anim,
             window,
             |ui| {
-                let modal_w = 480.0_f32.min(screen.width() - 32.0);
                 ui.set_width(modal_w);
 
                 ScrollArea::vertical()
@@ -2834,7 +2865,7 @@ impl InstancesView {
                     });
 
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if button_primary(ui, tokens, Some(VectorIcon::Check), "Создать инстанс")
                         .clicked()
                     {
@@ -2864,16 +2895,9 @@ impl InstancesView {
                                     state.selected_instance_id = Some(inst_id.clone());
                                     state.instances.push(manifest.clone());
 
-                                    state.installing_instance = Some(inst_id.clone());
-                                    state.install_error = None;
-                                    state.detailed_install_error = None;
-                                    state.current_install_stage =
-                                        crate::install_types::InstallStage::Manifest;
-                                    state.install_retries_count = 0;
-                                    state.install_eta_secs = None;
                                     state.status_message = Some((
                                         format!(
-                                            "Инстанс '{}' создан. Запущена установка...",
+                                            "Инстанс '{}' создан. Установка запрошена...",
                                             manifest.name
                                         ),
                                         false,
@@ -4568,11 +4592,18 @@ impl InstancesView {
                         ui.horizontal(|ui| {
                             let mut is_on = enabled;
                             if crate::widgets::smooth_toggle(ui, &mut is_on).changed() {
-                                toggle_pack_file(packs_dir, &name);
-                                invalidate_fs_cache::<Vec<(String, bool, u64)>>(
-                                    ui.ctx(),
-                                    ("mq_packs_dir_cache", packs_dir.to_path_buf()),
-                                );
+                                match toggle_pack_file(packs_dir, &name) {
+                                    Ok(()) => invalidate_fs_cache::<Vec<(String, bool, u64)>>(
+                                        ui.ctx(),
+                                        ("mq_packs_dir_cache", packs_dir.to_path_buf()),
+                                    ),
+                                    Err(e) => {
+                                        state.status_message = Some((
+                                            format!("Не удалось изменить состояние «{name}»: {e}"),
+                                            true,
+                                        ));
+                                    }
+                                }
                             }
                             let name_col = if enabled {
                                 tokens.text
@@ -5851,7 +5882,7 @@ impl InstancesView {
         target: mq_launch::QuickPlayTarget,
     ) {
         let is_running = state.running_instances.contains_key(inst_id);
-        let can_quick_play = !state.is_launching && !is_running;
+        let can_quick_play = instance_launch_available(state, inst_id);
         let label = if state.is_launching {
             "Запуск..."
         } else {
@@ -5865,17 +5896,65 @@ impl InstancesView {
             .on_disabled_hover_text(if is_running {
                 "Инстанс уже запущен"
             } else {
-                "Идет запуск игры..."
+                "Дождитесь завершения текущей установки или запуска."
             });
         if can_quick_play && resp.clicked() {
-            state.is_launching = true;
-            let _ = state
-                .cmd_sender
-                .send(UiWorkerCommand::LaunchInstanceQuickPlay {
-                    instance_id: inst_id.clone(),
-                    quick_play: target,
-                });
+            request_instance_launch(state, inst_id, Some(target));
         }
+    }
+}
+
+/// True selects full modpack preview/install; false keeps the native ZIP import.
+fn archive_import_route(path: &std::path::Path, zip_as_modpack: bool) -> Option<bool> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("mrpack") {
+        Some(true)
+    } else if ext.eq_ignore_ascii_case("zip") {
+        Some(zip_as_modpack)
+    } else {
+        None
+    }
+}
+
+fn instance_launch_available(state: &UiState, inst_id: &mq_core::InstanceId) -> bool {
+    !state.is_launching
+        && state.installing_instance.is_none()
+        && state.maintenance_worker.is_none()
+        && !state.running_instances.contains_key(inst_id)
+        && !state
+            .launch_cancel_flags
+            .keys()
+            .any(|id| !state.running_instances.contains_key(id))
+        && state.instances.iter().any(|inst| &inst.id == inst_id)
+}
+
+fn request_instance_launch(
+    state: &mut UiState,
+    inst_id: &mq_core::InstanceId,
+    quick_play: Option<mq_launch::QuickPlayTarget>,
+) {
+    if !instance_launch_available(state, inst_id) {
+        return;
+    }
+    let command = if let Some(quick_play) = quick_play {
+        UiWorkerCommand::LaunchInstanceQuickPlay {
+            instance_id: inst_id.clone(),
+            quick_play,
+        }
+    } else {
+        UiWorkerCommand::LaunchInstance {
+            instance_id: inst_id.clone(),
+            dry_run: false,
+        }
+    };
+    if state.cmd_sender.send(command).is_ok() {
+        state.selected_instance_id = Some(inst_id.clone());
+        state.is_launching = true;
+    } else {
+        state.status_message = Some((
+            "Не удалось передать команду запуска. Повторите попытку.".into(),
+            true,
+        ));
     }
 }
 
@@ -5946,18 +6025,34 @@ fn list_packs_in_dir(dir: &std::path::Path) -> Vec<(String, bool, u64)> {
     packs
 }
 
-fn toggle_pack_file(dir: &std::path::Path, filename: &str) {
-    let src = dir.join(filename);
-    let dst = if let Some(enabled_name) = strip_disabled_suffix(filename) {
-        dir.join(enabled_name)
-    } else {
-        dir.join(format!("{filename}.disabled"))
-    };
-    if std::fs::rename(&src, &dst).is_err() && dst.is_file() {
-        // On Windows, `rename` fails if the destination file already exists.
-        let _ = std::fs::remove_file(&dst);
-        let _ = std::fs::rename(&src, &dst);
+fn toggle_pack_file(dir: &std::path::Path, filename: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    // The UI lists directory entries; reject anything except a single local name.
+    if filename.is_empty() || filename.contains(['/', '\\']) || filename == "." || filename == ".."
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "Некорректное имя файла",
+        ));
     }
+    let src = mq_core::resolve_safe_path(dir, filename)
+        .map_err(|e| Error::new(ErrorKind::PermissionDenied, e.to_string()))?;
+    let new_name = strip_disabled_suffix(filename)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{filename}.disabled"));
+    let dst = dir.join(new_name);
+    match std::fs::symlink_metadata(&dst) {
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "Файл с таким именем уже существует",
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // Never delete an existing destination to make a rename succeed.
+    std::fs::rename(src, dst)
 }
 
 fn delete_pack_file(dir: &std::path::Path, filename: &str) -> std::io::Result<()> {
@@ -6014,8 +6109,24 @@ fn install_local_content_file(
     if same_file {
         return Ok(file_name);
     }
-    std::fs::copy(src_path, &dst_path)
-        .map_err(|e| format!("Не удалось скопировать файл {file_name}: {e}"))?;
+    let mut source = std::fs::File::open(src_path)
+        .map_err(|e| format!("Не удалось открыть файл {file_name}: {e}"))?;
+    let mut destination = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst_path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("Файл «{file_name}» уже существует. Переименуйте импортируемый файл.")
+            } else {
+                format!("Не удалось создать файл {file_name}: {e}")
+            }
+        })?;
+    if let Err(e) = std::io::copy(&mut source, &mut destination) {
+        drop(destination);
+        let _ = std::fs::remove_file(&dst_path);
+        return Err(format!("Не удалось скопировать файл {file_name}: {e}"));
+    }
     Ok(file_name)
 }
 
@@ -6113,6 +6224,49 @@ mod tests {
                 view.ui(ui, &mut state);
             });
         });
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn create_dialog_keeps_primary_and_cancel_footer_visible() {
+        use crate::components::registry::{begin_frame, end_frame, last_snapshot};
+        for (width, height) in [(1180.0, 740.0), (960.0, 600.0), (480.0, 320.0)] {
+            let (_tmp, mut state) = test_ui_state();
+            state.show_create_instance_dialog = true;
+            state.is_fetching_manifest = true;
+            let ctx = egui::Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let mut view = InstancesView::default();
+            for pass in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                    time: Some(pass as f64 * 0.25),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    begin_frame(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let tokens = Tokens::active(ctx);
+                        view.render_create_instance_modal(ui, &mut state, &tokens);
+                    });
+                    end_frame(ctx, pass);
+                });
+            }
+            let snapshot = last_snapshot(&ctx).unwrap();
+            for label in ["Создать инстанс", "Отмена"] {
+                let element = snapshot
+                    .elements
+                    .iter()
+                    .find(|el| el.label == label && el.interactive)
+                    .unwrap_or_else(|| panic!("missing footer {label} at {width}×{height}"));
+                assert!(
+                    element.visible && !element.clipped,
+                    "footer {label} clipped at {width}×{height}: {:?} vs {:?}",
+                    element.rect,
+                    element.clip_rect
+                );
+            }
+        }
     }
 
     #[test]
@@ -6218,7 +6372,7 @@ mod tests {
             install_local_content_file(&dst_dir, &upper_jar, &[".JAR"]).expect("case-insensitive");
         assert_eq!(installed_upper, "IRIS-SHADER.JAR");
 
-        toggle_pack_file(&dst_dir, "IRIS-SHADER.JAR");
+        toggle_pack_file(&dst_dir, "IRIS-SHADER.JAR").expect("disable pack");
         assert!(dst_dir.join("IRIS-SHADER.JAR.disabled").is_file());
         std::fs::rename(
             dst_dir.join("IRIS-SHADER.JAR.disabled"),
@@ -6231,8 +6385,85 @@ mod tests {
             .find(|(n, _, _)| n == "IRIS-SHADER.JAR.DISABLED")
             .expect("listed uppercase disabled pack");
         assert!(!iris_entry.1, "uppercase .DISABLED must report as disabled");
-        toggle_pack_file(&dst_dir, "IRIS-SHADER.JAR.DISABLED");
+        toggle_pack_file(&dst_dir, "IRIS-SHADER.JAR.DISABLED").expect("enable pack");
         assert!(dst_dir.join("IRIS-SHADER.JAR").is_file());
+    }
+
+    #[test]
+    fn zip_import_routes_curseforge_to_installer_and_preserves_native_archive() {
+        let path = std::path::Path::new("my-pack.ZIP");
+        assert_eq!(archive_import_route(path, true), Some(true));
+        assert_eq!(archive_import_route(path, false), Some(false));
+        assert_eq!(
+            archive_import_route(std::path::Path::new("pack.mrpack"), false),
+            Some(true)
+        );
+        assert_eq!(
+            archive_import_route(std::path::Path::new("pack.exe"), true),
+            None
+        );
+        assert!(InstancesView::default().import_zip_as_modpack);
+    }
+
+    #[test]
+    fn local_pack_toggle_and_import_never_replace_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let active = dir.path().join("pack.zip");
+        let disabled = dir.path().join("pack.zip.disabled");
+        std::fs::write(&active, b"active").unwrap();
+        std::fs::write(&disabled, b"disabled").unwrap();
+        assert_eq!(
+            toggle_pack_file(dir.path(), "pack.zip").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            toggle_pack_file(dir.path(), "pack.zip.disabled")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let imported = source.path().join("pack.zip");
+        std::fs::write(&imported, b"new").unwrap();
+        assert!(install_local_content_file(dir.path(), &imported, &[".zip"]).is_err());
+        assert_eq!(std::fs::read(active).unwrap(), b"active");
+        assert_eq!(std::fs::read(disabled).unwrap(), b"disabled");
+    }
+
+    #[test]
+    fn launch_request_guards_concurrent_install_pending_launch_and_disconnect() {
+        let (_tmp, mut state) = test_ui_state();
+        let a = state
+            .instance_mgr
+            .create_instance("A", "1.21.4", ModLoaderKind::Vanilla, None)
+            .unwrap();
+        let b = state
+            .instance_mgr
+            .create_instance("B", "1.21.4", ModLoaderKind::Vanilla, None)
+            .unwrap();
+        let a_id = a.id.clone();
+        let b_id = b.id.clone();
+        state.instances.extend([a, b]);
+        state.installing_instance = Some(a_id.clone());
+        request_instance_launch(&mut state, &b_id, None);
+        assert!(state.cmd_receiver.try_recv().is_err() && !state.is_launching);
+        state.installing_instance = None;
+        state.launch_cancel_flags.insert(
+            a_id.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        request_instance_launch(&mut state, &b_id, None);
+        assert!(state.cmd_receiver.try_recv().is_err() && !state.is_launching);
+        state.launch_cancel_flags.clear();
+        let (tx, rx) = flume::unbounded();
+        drop(rx);
+        state.cmd_sender = tx;
+        request_instance_launch(&mut state, &b_id, None);
+        assert!(!state.is_launching);
+        assert!(state
+            .status_message
+            .as_ref()
+            .is_some_and(|(_, is_error)| *is_error));
     }
 
     #[test]
@@ -6573,6 +6804,67 @@ mod tests {
             // Reset to uninstalled for next width iteration.
             let _ = std::fs::remove_file(inst_dir.join("install_state.json"));
             state.invalidate_install_cache(Some(&inst_id));
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn detail_maintenance_buttons_wrap_inside_viewport() {
+        use crate::components::registry::{begin_frame, end_frame, last_snapshot};
+        for (width, sidebar) in [(1180.0, 225.0), (960.0, 65.0)] {
+            let (_tmp, mut state) = test_ui_state();
+            let inst = state
+                .instance_mgr
+                .create_instance("Fabric Optimization", "1.21.1", ModLoaderKind::Fabric, None)
+                .unwrap();
+            let inst_id = inst.id.clone();
+            std::fs::write(
+                state
+                    .paths
+                    .instance_dir(inst_id.as_str())
+                    .join("install_state.json"),
+                r#"{"status":"ready"}"#,
+            )
+            .unwrap();
+            state.selected_instance_id = Some(inst_id);
+            state.instances.push(inst);
+            let ctx = egui::Context::default();
+            crate::fonts::configure_system_fonts(&ctx);
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let mut view = InstancesView {
+                view_mode: InstanceViewMode::List,
+                ..Default::default()
+            };
+            for pass in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 740.0))),
+                    time: Some(pass as f64 * 0.25),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    begin_frame(ctx);
+                    egui::SidePanel::left("test_sidebar")
+                        .exact_width(sidebar)
+                        .show(ctx, |_| {});
+                    egui::CentralPanel::default().show(ctx, |ui| view.ui(ui, &mut state));
+                    end_frame(ctx, pass);
+                });
+            }
+            let snapshot = last_snapshot(&ctx).unwrap();
+            for label in ["Проверить", "Переустановить"] {
+                let button = snapshot
+                    .elements
+                    .iter()
+                    .find(|e| e.label == label && e.interactive)
+                    .unwrap();
+                assert!(
+                    button.visible
+                        && !button.clipped
+                        && button.rect.x + button.rect.w <= width - 6.0,
+                    "{label} clipped at {width}: {:?}",
+                    button.rect
+                );
+            }
         }
     }
 

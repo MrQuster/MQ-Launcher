@@ -18,9 +18,7 @@ use mq_instances::InstanceManifest;
 use mq_mods::{CatalogSource, ProjectKind};
 
 use crate::animation::{animate_spring_f32, SpringConfig};
-use crate::catalog_flow::{
-    default_downloads_dir, format_size, is_safe_http_url, InstallJob, JobStatus, RetrySpec,
-};
+use crate::catalog_flow::{format_size, is_safe_http_url, InstallJob, JobStatus, RetrySpec};
 use crate::catalog_view::{source_color, source_name};
 use crate::components::{button_primary, button_secondary, render_badge, BadgeKind, FilterChip};
 use crate::install_types::InstallStage;
@@ -183,9 +181,10 @@ impl DownloadsView {
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if due || !dropped.is_empty() {
             state.manual.last_poll = Some(Instant::now());
-            let _ = state
-                .cmd_sender
-                .send(UiWorkerCommand::PollManual { dropped });
+            let _ = state.cmd_sender.send(UiWorkerCommand::PollManual {
+                generation: state.manual_generation,
+                dropped,
+            });
         }
         ctx.request_repaint_after(Duration::from_secs(2));
     }
@@ -702,9 +701,6 @@ impl DownloadsView {
             state.install_error = None;
             state.detailed_install_error = None;
         } else if let Some(id) = retry_id {
-            state.install_error = None;
-            state.detailed_install_error = None;
-            state.installing_instance = Some(id.clone());
             let _ = state
                 .cmd_sender
                 .send(UiWorkerCommand::InstallInstance { instance_id: id });
@@ -1225,6 +1221,7 @@ impl DownloadsView {
         if recheck {
             state.manual.last_poll = Some(Instant::now());
             let _ = state.cmd_sender.send(UiWorkerCommand::PollManual {
+                generation: state.manual_generation,
                 dropped: Vec::new(),
             });
         }
@@ -1814,44 +1811,13 @@ fn paint_speed_sparkline(ui: &mut Ui, tokens: &Tokens, stats: &SpeedChartStats) 
 }
 
 fn remove_pending_manual_item(state: &mut UiState, idx: usize) {
-    if idx < state.manual.pending.len() {
-        state.manual.pending.remove(idx);
-    }
-    if state.manual.pending.is_empty() {
-        state.manual.open = false;
-        state.manual_watcher = None;
-        return;
-    }
-    if state.manual_watcher.is_some() {
-        let inst_slug = state
-            .instances
-            .iter()
-            .find(|i| {
-                i.id.as_str() == state.manual.instance_label
-                    || i.name == state.manual.instance_label
-            })
-            .map(|i| i.id.as_str().to_string())
-            .unwrap_or_else(|| state.manual.instance_label.clone());
-        if InstanceId::is_valid_slug(&inst_slug) {
-            let instance_dir = state.paths.instance_dir(&inst_slug);
-            let watch_dir = default_downloads_dir().unwrap_or_else(|| state.paths.temp_dir());
-            state.manual_watcher = Some(std::sync::Arc::new(parking_lot::Mutex::new(
-                mq_mods::BlockedDownloadsWatcher::new(
-                    instance_dir,
-                    watch_dir,
-                    state.manual.pending.clone(),
-                ),
-            )));
-        } else {
-            state.manual_watcher = None;
-        }
-    }
+    state.remove_manual_pending(idx);
 }
 
 fn compute_downloads_summary(state: &UiState) -> DownloadsSummary {
     let active_count = state.active_download_count();
     let active_jobs_count = state.jobs.active_count();
-    let manual_pending_count = state.manual.remaining();
+    let manual_pending_count = state.manual_pending_count();
     let history_count = state.download_history.len();
     let speed_stats = compute_speed_stats(&state.download_speed_history);
 

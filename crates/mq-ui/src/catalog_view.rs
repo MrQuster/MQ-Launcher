@@ -807,12 +807,31 @@ impl CatalogView {
     fn drive_search(&self, ui: &Ui, state: &mut UiState, now: Instant) {
         if state.catalog.is_due(now) {
             let (request_id, query) = state.catalog.begin_request();
-            let _ = state.cmd_sender.send(UiWorkerCommand::SearchCatalog {
-                request_id,
-                latest: state.catalog.latest_request.clone(),
-                source: state.catalog.source,
-                query,
-            });
+            if state
+                .cmd_sender
+                .send(UiWorkerCommand::SearchCatalog {
+                    request_id,
+                    latest: state.catalog.latest_request.clone(),
+                    source: state.catalog.source,
+                    query,
+                })
+                .is_err()
+            {
+                let errors = [CatalogSource::Modrinth, CatalogSource::CurseForge]
+                    .into_iter()
+                    .filter(|src| state.catalog.source.includes(*src))
+                    .map(|source| crate::catalog_state::CatalogSourceError {
+                        source,
+                        kind: CatalogErrorKind::Other,
+                        message: "Служба фоновых задач недоступна. Повторите попытку.".into(),
+                    })
+                    .collect();
+                state.catalog.apply_page(crate::catalog_state::CatalogPage {
+                    request_id,
+                    errors,
+                    ..Default::default()
+                });
+            }
         } else if let Some(left) = state.catalog.debounce_remaining(now) {
             ui.ctx().request_repaint_after(left);
         } else if !state.catalog.searched

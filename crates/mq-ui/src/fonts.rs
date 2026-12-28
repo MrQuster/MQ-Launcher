@@ -22,6 +22,10 @@ pub const PROPORTIONAL_FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/cantarell/Cantarell-VF.otf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
     "/usr/share/fonts/gnu-free/FreeSans.otf",
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
 ];
@@ -37,6 +41,9 @@ pub const MONOSPACE_FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
     "/usr/share/fonts/IosevkaNerdFont/IosevkaNerdFontMono-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
     "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/gnu-free/FreeMono.otf",
 ];

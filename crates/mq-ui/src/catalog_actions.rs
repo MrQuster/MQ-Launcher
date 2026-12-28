@@ -10,6 +10,15 @@ use crate::catalog_flow::{InstallDialog, InstallTarget, RetrySpec};
 use crate::catalog_ops::PlanRequest;
 use crate::state::{UiState, UiWorkerCommand};
 
+const WORKER_UNAVAILABLE: &str = "Служба фоновых задач недоступна. Повторите попытку.";
+const VANILLA_MOD_UNSUPPORTED: &str =
+    "Vanilla не загружает моды. Выберите инстанс с Fabric, Forge, NeoForge или Quilt. Датапаки устанавливаются через раздел миров.";
+
+fn catalog_target_error(kind: ProjectKind, loader: ModLoaderKind) -> Option<&'static str> {
+    (kind == ProjectKind::Mod && loader == ModLoaderKind::Vanilla)
+        .then_some(VANILLA_MOD_UNSUPPORTED)
+}
+
 /// Loader filter for a content kind: only mods (and modpacks) depend on the loader.
 pub fn loader_filter(kind: ProjectKind, loader: ModLoaderKind) -> Option<ModLoaderKind> {
     match kind {
@@ -23,12 +32,19 @@ impl UiState {
     pub fn open_project(&mut self, hit: CatalogHit) {
         let (source, project_id, kind) = (hit.source, hit.project_id.clone(), hit.project_kind);
         let request_id = self.project.begin(hit);
-        let _ = self.cmd_sender.send(UiWorkerCommand::LoadProject {
-            request_id,
-            source,
-            project_id,
-            kind,
-        });
+        if self
+            .cmd_sender
+            .send(UiWorkerCommand::LoadProject {
+                request_id,
+                source,
+                project_id,
+                kind,
+            })
+            .is_err()
+        {
+            self.project
+                .apply(request_id, Err(WORKER_UNAVAILABLE.into()));
+        }
     }
 
     /// Opens the install dialog for mods / resource packs / shaders. The default target is the
@@ -121,7 +137,11 @@ impl UiState {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| stem.clone());
         let hit = CatalogHit {
-            source: mq_mods::CatalogSource::Modrinth,
+            source: if lower.ends_with(".zip") {
+                mq_mods::CatalogSource::CurseForge
+            } else {
+                mq_mods::CatalogSource::Modrinth
+            },
             project_id: String::new(),
             slug: stem.clone(),
             title: stem,
@@ -141,15 +161,10 @@ impl UiState {
                 name: instance_name,
             },
         ));
-        self.install_seq += 1;
-        let request_id = self.install_seq;
         if let Some(d) = self.install.as_mut() {
-            d.request_id = request_id;
-            d.loading = true;
+            d.local_archive = Some(path);
         }
-        let _ = self
-            .cmd_sender
-            .send(UiWorkerCommand::PreviewLocalPack { request_id, path });
+        self.replan_install();
     }
 
     /// Starts looking for newer versions of the files installed in `id`.
@@ -164,12 +179,20 @@ impl UiState {
         self.updates.checked = false;
         self.updates.items.clear();
         self.updates.error = None;
-        let _ = self.cmd_sender.send(UiWorkerCommand::CheckUpdates {
-            request_id: self.updates.request_id,
-            instance_id: id,
-            mc_version,
-            loader,
-        });
+        if self
+            .cmd_sender
+            .send(UiWorkerCommand::CheckUpdates {
+                request_id: self.updates.request_id,
+                instance_id: id,
+                mc_version,
+                loader,
+            })
+            .is_err()
+        {
+            self.updates.checking = false;
+            self.updates.checked = true;
+            self.updates.error = Some(WORKER_UNAVAILABLE.into());
+        }
     }
 
     /// Updates one file from the last check; progress shows up in the downloads queue.
@@ -187,11 +210,16 @@ impl UiState {
             1,
             None,
         );
-        let _ = self.cmd_sender.send(UiWorkerCommand::ApplyUpdate {
+        if let Err(err) = self.cmd_sender.send(UiWorkerCommand::ApplyUpdate {
             job_id,
             instance_id: id,
             candidate: Box::new(cand),
-        });
+        }) {
+            if let UiWorkerCommand::ApplyUpdate { candidate, .. } = err.0 {
+                self.updates.items.insert(index, *candidate);
+            }
+            self.finish_job(job_id, Err(WORKER_UNAVAILABLE.into()));
+        }
     }
 
     /// Changes the target instance of the open dialog and recomputes the plan.
@@ -222,15 +250,22 @@ impl UiState {
         if d.is_modpack() {
             d.preview = None;
             d.confirm_modpack = false;
-            let Some(version) = d.version.clone() else {
+            let command = if let Some(path) = d.local_archive.clone() {
+                UiWorkerCommand::PreviewLocalPack { request_id, path }
+            } else if let Some(version) = d.version.clone() {
+                UiWorkerCommand::PrepareModpack {
+                    request_id,
+                    version,
+                }
+            } else {
                 d.loading = false;
                 d.error = Some("Не выбрана версия сборки".to_string());
                 return;
             };
-            let _ = self.cmd_sender.send(UiWorkerCommand::PrepareModpack {
-                request_id,
-                version,
-            });
+            if self.cmd_sender.send(command).is_err() {
+                d.loading = false;
+                d.error = Some(WORKER_UNAVAILABLE.into());
+            }
             return;
         }
 
@@ -252,6 +287,11 @@ impl UiState {
             d.error = Some("Инстанс не найден".to_string());
             return;
         };
+        if let Some(error) = catalog_target_error(kind, inst.loader) {
+            d.loading = false;
+            d.error = Some(error.into());
+            return;
+        }
         let req = PlanRequest {
             source,
             project_id,
@@ -262,9 +302,14 @@ impl UiState {
             selected_optionals: selected,
             instance_dir: Some(self.paths.instance_dir(id.as_str())),
         };
-        let _ = self
+        if self
             .cmd_sender
-            .send(UiWorkerCommand::PlanInstall { request_id, req });
+            .send(UiWorkerCommand::PlanInstall { request_id, req })
+            .is_err()
+        {
+            d.loading = false;
+            d.error = Some(WORKER_UNAVAILABLE.into());
+        }
     }
 
     /// Confirms the dialog: queues a job (and opens the manual dialog for blocked files).
@@ -274,6 +319,19 @@ impl UiState {
         };
         if !d.can_confirm() {
             return;
+        }
+        if let InstallTarget::Existing(id) = &d.target {
+            let error = match self.instances.iter().find(|i| &i.id == id) {
+                Some(inst) => catalog_target_error(d.hit.project_kind, inst.loader),
+                None => Some("Инстанс не найден. Выберите другой инстанс."),
+            };
+            if let Some(error) = error {
+                if let Some(d) = self.install.as_mut() {
+                    d.error = Some(error.into());
+                    d.plan = None;
+                }
+                return;
+            }
         }
         let d = self.install.take().expect("checked above");
 
@@ -296,12 +354,18 @@ impl UiState {
                 preview.file_count,
                 Some(retry),
             );
-            let _ = self.cmd_sender.send(UiWorkerCommand::StartModpackJob {
-                job_id,
-                cancel,
-                instance_name: name,
-                preview,
-            });
+            if self
+                .cmd_sender
+                .send(UiWorkerCommand::StartModpackJob {
+                    job_id,
+                    cancel,
+                    instance_name: name,
+                    preview,
+                })
+                .is_err()
+            {
+                self.finish_job(job_id, Err(WORKER_UNAVAILABLE.into()));
+            }
             return;
         }
 
@@ -311,12 +375,13 @@ impl UiState {
             .chain(d.batch_hits.iter())
             .map(|h| (h.source, h.project_id.clone()))
             .collect();
-        self.catalog
-            .remove_queued(queued_keys.iter().map(|(src, pid)| (*src, pid.as_str())));
-
         let (Some(plan), InstallTarget::Existing(instance_id)) = (d.plan, d.target) else {
             return;
         };
+        // A confirmed plan is now represented by jobs (including retry specs) or
+        // a manual-download dialog. Only now remove its selected projects from the queue.
+        self.catalog
+            .remove_queued(queued_keys.iter().map(|(src, pid)| (*src, pid.as_str())));
         let kind = d.hit.project_kind;
         let fallback_source = d.hit.source;
         let sources_map = d.sources;
@@ -327,8 +392,10 @@ impl UiState {
         let blocked = plan.blocked_downloads;
         if downloads.is_empty() {
             // Nothing can be fetched automatically: go straight to the manual dialog.
-            if !blocked.is_empty() || !blocked_dl.is_empty() {
+            if !blocked.is_empty() {
                 self.open_manual_dialog(&instance_id, blocked);
+            } else if !blocked_dl.is_empty() {
+                self.status_message = Some(("Нет данных для ручной загрузки".into(), true));
             }
             return;
         }
@@ -388,15 +455,21 @@ impl UiState {
                 src_downloads.len(),
                 Some(retry),
             );
-            let _ = self.cmd_sender.send(UiWorkerCommand::StartContentJob {
-                job_id,
-                cancel,
-                instance_id: instance_id.clone(),
-                kind,
-                source,
-                downloads: src_downloads,
-                blocked: group_blocked,
-            });
+            if self
+                .cmd_sender
+                .send(UiWorkerCommand::StartContentJob {
+                    job_id,
+                    cancel,
+                    instance_id: instance_id.clone(),
+                    kind,
+                    source,
+                    downloads: src_downloads,
+                    blocked: group_blocked,
+                })
+                .is_err()
+            {
+                self.finish_job(job_id, Err(WORKER_UNAVAILABLE.into()));
+            }
         }
     }
 
@@ -441,7 +514,9 @@ impl UiState {
                 preview,
             },
         };
-        let _ = self.cmd_sender.send(cmd);
+        if self.cmd_sender.send(cmd).is_err() {
+            self.finish_job(job_id, Err(WORKER_UNAVAILABLE.into()));
+        }
     }
 }
 
@@ -513,6 +588,96 @@ mod tests {
     }
 
     #[test]
+    fn local_archive_retry_preserves_origin_and_instance_name() {
+        let (mut st, _t) = state();
+        let path = std::path::PathBuf::from("/tmp/Pack.mrpack");
+        st.import_local_pack_with_name(path.clone(), Some(" Custom ".into()));
+        let old_id = match st.cmd_receiver.try_recv().unwrap() {
+            UiWorkerCommand::PreviewLocalPack {
+                request_id,
+                path: sent,
+            } => {
+                assert_eq!(sent, path);
+                request_id
+            }
+            _ => panic!("expected PreviewLocalPack"),
+        };
+        let d = st.install.as_mut().unwrap();
+        d.loading = false;
+        d.error = Some("Temporary error".into());
+        st.replan_install();
+        let d = st.install.as_ref().unwrap();
+        assert!(d.loading && d.error.is_none() && d.request_id > old_id);
+        assert_eq!(
+            d.target,
+            InstallTarget::NewInstance {
+                name: "Custom".into()
+            }
+        );
+        assert_eq!(d.local_archive.as_ref(), Some(&path));
+        assert!(matches!(
+            st.cmd_receiver.try_recv().unwrap(),
+            UiWorkerCommand::PreviewLocalPack { request_id, path: sent }
+                if request_id == d.request_id && sent == path
+        ));
+    }
+
+    #[test]
+    fn disconnected_worker_does_not_leave_failed_tasks_loading() {
+        let (mut st, _t) = state();
+        let inst = st
+            .instance_mgr
+            .create_instance("Test", "1.21.4", ModLoaderKind::Fabric, None)
+            .unwrap();
+        st.instances.push(inst.clone());
+        st.selected_instance_id = Some(inst.id.clone());
+        let (tx, rx) = flume::unbounded();
+        drop(rx);
+        st.cmd_sender = tx;
+        st.open_project(hit(ProjectKind::Mod));
+        assert!(!st.project.loading && st.project.error.is_some());
+        st.open_install_content(hit(ProjectKind::Mod));
+        assert!(st
+            .install
+            .as_ref()
+            .is_some_and(|d| !d.loading && d.error.is_some()));
+        st.check_updates(inst.id);
+        assert!(!st.updates.checking && st.updates.checked && st.updates.error.is_some());
+        st.import_local_pack("/tmp/P.mrpack".into());
+        assert!(st
+            .install
+            .as_ref()
+            .is_some_and(|d| !d.loading && d.error.is_some()));
+    }
+
+    #[test]
+    fn install_send_failure_keeps_a_retryable_failed_job() {
+        let (mut st, _t) = state();
+        let inst = st
+            .instance_mgr
+            .create_instance("Test", "1.21.4", ModLoaderKind::Fabric, None)
+            .unwrap();
+        st.instances.push(inst.clone());
+        st.selected_instance_id = Some(inst.id);
+        st.open_install_content(hit(ProjectKind::Mod));
+        let d = st.install.as_mut().unwrap();
+        d.loading = false;
+        d.plan = Some(DependencyResolutionPlan {
+            downloads: vec![dl("a", "https://cdn.modrinth.com/a.jar")],
+            ..Default::default()
+        });
+        let (tx, rx) = flume::unbounded();
+        drop(rx);
+        st.cmd_sender = tx;
+        st.confirm_install();
+        let j = &st.jobs.jobs[0];
+        assert!(matches!(j.status, JobStatus::Failed(_)) && j.retry.is_some());
+        let id = j.id;
+        st.retry_job(id);
+        assert!(matches!(st.jobs.jobs[0].status, JobStatus::Failed(_)));
+    }
+
+    #[test]
     fn loader_filter_only_for_mods_and_packs() {
         assert_eq!(
             loader_filter(ProjectKind::Mod, ModLoaderKind::Fabric),
@@ -526,6 +691,45 @@ mod tests {
             loader_filter(ProjectKind::Mod, ModLoaderKind::Vanilla),
             None
         );
+    }
+
+    #[test]
+    fn vanilla_target_blocks_catalog_mods_but_allows_pack_and_shader_plans() {
+        let (mut st, _t) = state();
+        let vanilla = st
+            .instance_mgr
+            .create_instance("Plain", "1.21.4", ModLoaderKind::Vanilla, None)
+            .unwrap();
+        let fabric = st
+            .instance_mgr
+            .create_instance("Fabric", "1.21.4", ModLoaderKind::Fabric, None)
+            .unwrap();
+        let forge = st
+            .instance_mgr
+            .create_instance("Forge", "1.21.4", ModLoaderKind::Forge, None)
+            .unwrap();
+        st.instances
+            .extend([vanilla.clone(), fabric.clone(), forge.clone()]);
+        st.selected_instance_id = Some(vanilla.id.clone());
+        st.open_install_content(hit(ProjectKind::Mod));
+        assert!(st.install.as_ref().is_some_and(|d| !d.loading
+            && !d.can_confirm()
+            && d.error.as_deref() == Some(VANILLA_MOD_UNSUPPORTED)));
+        assert!(st.cmd_receiver.try_recv().is_err());
+
+        // Switching targets uses the normal replan flow; browsing remains unchanged.
+        for id in [&fabric.id, &forge.id] {
+            st.set_install_target(id.clone());
+            assert!(matches!(st.cmd_receiver.try_recv().unwrap(),
+                UiWorkerCommand::ScanInstanceMods { instance_id } if &instance_id == id));
+            assert!(matches!(st.cmd_receiver.try_recv().unwrap(),
+                UiWorkerCommand::PlanInstall { req, .. } if req.kind == ProjectKind::Mod && req.loader.is_some()));
+        }
+        for kind in [ProjectKind::ResourcePack, ProjectKind::Shader] {
+            st.open_install_content(hit(kind));
+            assert!(matches!(st.cmd_receiver.try_recv().unwrap(),
+                UiWorkerCommand::PlanInstall { req, .. } if req.kind == kind && req.loader.is_none()));
+        }
     }
 
     #[test]
@@ -640,10 +844,11 @@ mod tests {
         let d = st.install.as_mut().unwrap();
         d.loading = false;
         d.plan = Some(DependencyResolutionPlan {
-            downloads: vec![dl("x", "")],
+            downloads: vec![],
             blocked_downloads: vec![blocked],
             ..Default::default()
         });
+        assert!(st.install.as_ref().unwrap().can_confirm());
         st.confirm_install();
         assert!(st.jobs.jobs.is_empty());
         assert!(st.manual.open);

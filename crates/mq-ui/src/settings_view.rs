@@ -125,7 +125,8 @@ fn liquid_glass_slider(
     }
 
     let id = ui.make_persistent_id(id_source);
-    let track_w = width.max(120.0);
+    // Reserve room for the numeric readout, including on compact windows.
+    let track_w = width.min((ui.available_width() - 58.0).max(30.0)).max(30.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let (rect, mut resp) =
@@ -151,6 +152,42 @@ fn liquid_glass_slider(
             }
         }
 
+        // The custom painted slider must remain operable with the keyboard.
+        if resp.has_focus() && ui.is_enabled() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            let (left, right, home, end) = ui.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Home),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::End),
+                )
+            });
+            let step = (span / 100.0).max(10.0_f32.powi(-(decimals.min(6) as i32)));
+            let next = if home {
+                min
+            } else if end {
+                max
+            } else if left {
+                (*value - step).max(min)
+            } else if right {
+                (*value + step).min(max)
+            } else {
+                *value
+            };
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                resp.mark_changed();
+            }
+        }
         let frac = ((*value - min) / span).clamp(0.0, 1.0);
         let anim_frac = crate::animation::animate_spring_f32(
             ui.ctx(),
@@ -170,6 +207,14 @@ fn liquid_glass_slider(
 
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
+            if resp.has_focus() {
+                p.rect_stroke(
+                    rect.expand(2.0),
+                    CornerRadius::same(16),
+                    Stroke::new(1.0_f32, tokens.accent),
+                    StrokeKind::Inside,
+                );
+            }
             let cy = rect.center().y;
             let track_h = 5.0_f32;
             let track_rect = egui::Rect::from_min_max(
@@ -298,12 +343,17 @@ impl SettingsView {
                         Some("У вас установлена самая актуальная версия лаунчера.".to_string());
                 }
                 Err(e) => {
+                    self.available_update = None;
                     self.update_check_result = Some(format!("Ошибка проверки обновлений: {e}"));
                 }
             }
         }
         if let Some(frac) = state.pending_update_progress.take() {
-            self.update_progress = frac;
+            self.update_progress = if frac.is_finite() {
+                frac.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
         if let Some(err) = state.pending_update_error.take() {
             self.is_downloading_update = false;
@@ -329,13 +379,20 @@ impl SettingsView {
         let mut active_tab_rect: Option<egui::Rect> = None;
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
             ui.heading(
                 RichText::new(tr("tab_settings", &lang))
                     .color(tokens.text)
                     .strong(),
             );
-            ui.add_space(8.0);
+            if primary_emerald_button(ui, Some(VectorIcon::Check), tr("btn_save", &lang)).clicked()
+            {
+                save_settings(ui, state, is_en);
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
             // Sub-navigation tabs
             let sub_tabs = [
@@ -469,7 +526,10 @@ impl SettingsView {
         ui.add_space(8.0);
 
         ScrollArea::vertical()
-            .id_salt("settings_scroll_area")
+            // Each tab has its own scroll position: entering a new settings
+            // page never inherits the bottom of the customization studio.
+            .id_salt(("settings_scroll_area", current_section.tab_index()))
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::animation::render_tab_transition(
                     ui,
@@ -495,40 +555,6 @@ impl SettingsView {
                 );
 
                 ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                if primary_emerald_button(ui, Some(VectorIcon::Check), tr("btn_save", &lang))
-                    .clicked()
-                {
-                    match state.config.save(&state.paths) {
-                        Ok(()) => {
-                            apply_theme(ui.ctx(), &state.config.theme);
-                            state.status_message = Some((
-                                tr_set(
-                                    is_en,
-                                    "Настройки успешно сохранены в config.toml и theme.toml",
-                                    "Settings saved to config.toml and theme.toml",
-                                )
-                                .to_string(),
-                                false,
-                            ));
-                        }
-                        Err(e) => {
-                            state.status_message = Some((
-                                format!(
-                                    "{}: {e}",
-                                    tr_set(
-                                        is_en,
-                                        "Ошибка сохранения настроек",
-                                        "Failed to save settings"
-                                    )
-                                ),
-                                true,
-                            ));
-                        }
-                    }
-                }
             });
     }
 
@@ -1402,13 +1428,15 @@ impl SettingsView {
                 if state.config.theme.background_style == BackgroundStyle::CustomImage {
                     ui.add_space(6.0);
                     let mut bg_path = state.config.theme.backdrop_path.clone().unwrap_or_default();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Изображение:").color(tokens.text));
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut bg_path)
                                     .hint_text("Путь к .png / .jpg / .webp")
-                                    .desired_width((ui.available_width() - 100.0).max(160.0)),
+                                    .desired_width(
+                                        (ui.available_width() - 80.0).clamp(90.0, 600.0),
+                                    ),
                             )
                             .changed()
                         {
@@ -1491,7 +1519,7 @@ impl SettingsView {
                     );
                     ui.add_space(10.0);
 
-                    let opt_slider_w = (ui.available_width() - 250.0).clamp(160.0, 280.0);
+                    let opt_slider_w = (ui.available_width() - 250.0).clamp(90.0, 280.0);
                     egui::Grid::new("liquid_glass_optics_grid")
                         .num_columns(2)
                         .spacing(Vec2::new(20.0, 10.0))
@@ -1515,7 +1543,7 @@ impl SettingsView {
                                 if r.changed() {
                                     style_dirty = true;
                                 }
-                                if r.drag_stopped() || r.clicked() {
+                                if r.drag_stopped() || r.clicked() || (r.changed() && !r.dragged()) {
                                     should_save = true;
                                 }
                                 ui.end_row();
@@ -1841,49 +1869,67 @@ impl SettingsView {
                 ui.set_width(ui.available_width());
 
                 // 1. RAM Allocation
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Выделение оперативной памяти (JVM RAM)")
                             .strong()
                             .size(14.0),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_glass_button(
-                            ui,
-                            Some(VectorIcon::Cpu),
-                            "Оптимизировать под мой ПК",
-                        )
-                        .clicked()
-                        {
-                            let total_ram = mq_core::total_memory_mb();
-                            let rec = mq_launch::recommend_jvm_tuning(total_ram, 21, 0);
-                            state.config.default_memory_min_mb = rec.memory_min_mb;
-                            state.config.default_memory_max_mb = rec.memory_max_mb;
-                            state.config.default_jvm_args = rec.jvm_args;
-                            state.status_message = Some((rec.summary_ru.clone(), false));
-                            let _ = state.config.save(&state.paths);
+                    if secondary_glass_button(
+                        ui,
+                        Some(VectorIcon::Cpu),
+                        "Оптимизировать под мой ПК",
+                    )
+                    .clicked()
+                    {
+                        let total_ram = mq_core::total_memory_mb();
+                        let rec = mq_launch::recommend_jvm_tuning(total_ram, 21, 0);
+                        state.config.default_memory_min_mb = rec.memory_min_mb;
+                        state.config.default_memory_max_mb = rec.memory_max_mb;
+                        state.config.default_jvm_args = rec.jvm_args;
+                        state.status_message = Some((rec.summary_ru.clone(), false));
+                        if let Err(e) = state.config.save(&state.paths) {
+                            state.status_message =
+                                Some((format!("Ошибка сохранения настроек: {e}"), true));
                         }
-                    });
+                    }
                 });
                 ui.add_space(4.0);
-
-                ui.horizontal(|ui| {
-                    ui.label("Минимум RAM (-Xms):");
-                    ui.add(
-                        egui::Slider::new(&mut state.config.default_memory_min_mb, 512..=8192)
-                            .suffix(" MB")
-                            .step_by(256.0),
-                    );
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Максимум RAM (-Xmx):");
-                    ui.add(
-                        egui::Slider::new(&mut state.config.default_memory_max_mb, 1024..=32768)
+                let changed_min = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.label("Минимум RAM (-Xms):");
+                        ui.add(
+                            egui::Slider::new(&mut state.config.default_memory_min_mb, 512..=8192)
+                                .suffix(" MB")
+                                .step_by(256.0),
+                        )
+                        .changed()
+                    })
+                    .inner;
+                let changed_max = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.label("Максимум RAM (-Xmx):");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut state.config.default_memory_max_mb,
+                                1024..=32768,
+                            )
                             .suffix(" MB")
                             .step_by(512.0),
-                    );
-                });
+                        )
+                        .changed()
+                    })
+                    .inner;
+                reconcile_ram(
+                    &mut state.config.default_memory_min_mb,
+                    &mut state.config.default_memory_max_mb,
+                    changed_min && !changed_max,
+                );
+                ui.label(
+                    RichText::new("Минимум не может превышать максимум.")
+                        .small()
+                        .color(tokens.text_muted),
+                );
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -2350,9 +2396,14 @@ impl SettingsView {
                             !state.config.launcher_locale.starts_with("en")
                         };
                         if ui.selectable_label(is_active, lang.native_name()).clicked() {
+                            if locale_follows_launcher(
+                                &state.config.launcher_locale,
+                                &state.config.default_mc_locale,
+                            ) {
+                                state.config.default_mc_locale =
+                                    mq_meta::launcher_locale_to_mc_locale(lang.code()).to_string();
+                            }
                             state.config.launcher_locale = lang.code().to_string();
-                            state.config.default_mc_locale =
-                                mq_meta::launcher_locale_to_mc_locale(lang.code()).to_string();
                             if let Err(e) = state.config.save(&state.paths) {
                                 state.status_message = Some((
                                     format!(
@@ -2400,7 +2451,7 @@ impl SettingsView {
                     .map(format_mc_locale_clean)
                     .unwrap_or_else(|| state.config.default_mc_locale.clone());
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr_set(
                             is_en,
@@ -2414,56 +2465,92 @@ impl SettingsView {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                crate::widgets::paint_vector_icon(ui.painter(), rect, VectorIcon::Search, Color32::from_rgb(0x3B, 0x82, 0xF6));
-                let frame_resp = egui::Frame::new()
-                    .fill(tokens.bg_input)
-                    .stroke(Stroke::new(1.0_f32, tokens.border))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(324.0, 18.0));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.mc_locale_search)
-                                .frame(false)
-                                .hint_text(tr_set(
-                                    is_en,
-                                    "Поиск по всем 80+ языкам Minecraft (напр. українська, русский, polski)...",
-                                    "Search 80+ Minecraft locales (e.g. English, Russian, Japanese)...",
-                                ))
-                                .desired_width(324.0)
-                                .vertical_align(egui::Align::Center),
-                        );
-                    });
-                register_widget(
-                    ui,
-                    &frame_resp.response,
-                    ElementMeta::new(ElementKind::Input)
-                        .id("mc_locale_search")
-                        .label(tr_set(is_en, "Поиск языка Minecraft", "Search Minecraft locale"))
-                        .text(self.mc_locale_search.as_str())
-                        .fg(tokens.text)
-                        .bg(tokens.bg_input),
-                );
-            });
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    crate::widgets::paint_vector_icon(
+                        ui.painter(),
+                        rect,
+                        VectorIcon::Search,
+                        tokens.accent,
+                    );
+                    let frame_resp = egui::Frame::new()
+                        .fill(tokens.bg_input)
+                        .stroke(Stroke::new(1.0_f32, tokens.border))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            let width = ui.available_width().max(1.0);
+                            ui.add_sized(
+                                Vec2::new(width, 28.0),
+                                egui::TextEdit::singleline(&mut self.mc_locale_search)
+                                    .frame(false)
+                                    // The surrounding Frame supplies padding. Egui 0.31 returns
+                                    // the inner response rect excluding TextEdit's own margin;
+                                    // zeroing that duplicate margin keeps the actual target 28pt.
+                                    .margin(egui::Margin::ZERO)
+                                    .min_size(Vec2::new(width, 28.0))
+                                    .hint_text(tr_set(
+                                        is_en,
+                                        "Найти язык Minecraft…",
+                                        "Find Minecraft language…",
+                                    ))
+                                    .vertical_align(egui::Align::Center),
+                            )
+                        });
+                    // Register the actual editable widget, not its decorative frame.
+                    register_widget(
+                        ui,
+                        &frame_resp.inner,
+                        ElementMeta::new(ElementKind::Input)
+                            .id("mc_locale_search")
+                            .label(tr_set(
+                                is_en,
+                                "Поиск языка Minecraft",
+                                "Search Minecraft locale",
+                            ))
+                            .text(self.mc_locale_search.as_str())
+                            .fg(tokens.text)
+                            .bg(tokens.bg_input),
+                    );
+                });
 
                 ui.add_space(6.0);
                 let search_results = search_mc_locales(&self.mc_locale_search);
-                ScrollArea::vertical()
-                    .max_height(160.0)
-                    .id_salt("mc_locales_scroll")
-                    .show(ui, |ui| {
-                        for loc in search_results.iter().take(25) {
-                            let is_active = state.config.default_mc_locale == loc.code;
-                            if ui
-                                .selectable_label(is_active, format_mc_locale_clean(loc))
-                                .clicked()
-                            {
-                                state.config.default_mc_locale = loc.code.to_string();
-                                let _ = state.config.save(&state.paths);
+                if search_results.is_empty() {
+                    ui.label(
+                        RichText::new(tr_set(
+                            is_en,
+                            "Языки не найдены. Попробуйте другой запрос.",
+                            "No languages found. Try another search.",
+                        ))
+                        .color(tokens.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr_set(is_en, "Языков", "Languages"),
+                            search_results.len()
+                        ))
+                        .small()
+                        .color(tokens.text_muted),
+                    );
+                    // The full set is browsable when no search is entered.
+                    ScrollArea::vertical()
+                        .max_height(180.0)
+                        .id_salt("mc_locales_scroll")
+                        .show(ui, |ui| {
+                            for loc in &search_results {
+                                let is_active = state.config.default_mc_locale == loc.code;
+                                if ui
+                                    .selectable_label(is_active, format_mc_locale_clean(loc))
+                                    .clicked()
+                                {
+                                    state.config.default_mc_locale = loc.code.to_string();
+                                    save_settings(ui, state, is_en);
+                                }
                             }
-                        }
-                    });
+                        });
+                }
             },
         );
     }
@@ -2523,29 +2610,51 @@ impl SettingsView {
                 for (label, path) in path_rows {
                     let display_path =
                         crate::opener::strip_windows_verbatim_prefix(&path.display().to_string());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(label).color(tokens.text_muted).small());
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&display_path)
-                                    .color(tokens.text)
-                                    .monospace()
-                                    .small(),
-                            )
-                            .truncate(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if secondary_glass_button(
-                                ui,
-                                Some(VectorIcon::Folder),
-                                tr_set(is_en, "Открыть", "Open"),
-                            )
-                            .clicked()
-                            {
-                                let _ = crate::opener::open_that(&path);
+                        if secondary_glass_button(
+                            ui,
+                            Some(VectorIcon::Folder),
+                            tr_set(is_en, "Открыть", "Open"),
+                        )
+                        .clicked()
+                        {
+                            if let Err(e) = crate::opener::open_that(&path) {
+                                state.status_message = Some((
+                                    format!(
+                                        "{}: {e}",
+                                        tr_set(
+                                            is_en,
+                                            "Не удалось открыть каталог",
+                                            "Could not open directory"
+                                        )
+                                    ),
+                                    true,
+                                ));
                             }
-                        });
+                        }
+                        if ui
+                            .small_button(tr_set(is_en, "Копировать", "Copy"))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(display_path.to_string());
+                            state.status_message = Some((
+                                tr_set(is_en, "Путь скопирован", "Path copied").to_owned(),
+                                false,
+                            ));
+                        }
                     });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&display_path)
+                                .color(tokens.text)
+                                .monospace()
+                                .small(),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&display_path);
+                    ui.add_space(5.0);
                 }
 
                 ui.add_space(8.0);
@@ -2648,7 +2757,7 @@ impl SettingsView {
                         .strong(),
                     );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(tr_set(
                             is_en,
                             "Максимум параллельных HTTP-соединений:",
@@ -2684,7 +2793,7 @@ impl SettingsView {
                         ("Авто (Vulkan -> OpenGL)", "Vulkan (WGPU)")
                     };
                     let mut changed_backend = false;
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .selectable_value(
                                 &mut state.config.ui_backend,
@@ -3098,6 +3207,45 @@ impl SettingsView {
     }
 }
 
+fn save_settings(ui: &Ui, state: &mut UiState, is_en: bool) {
+    match state.config.save(&state.paths) {
+        Ok(()) => {
+            apply_theme(ui.ctx(), &state.config.theme);
+            state.status_message = Some((
+                tr_set(is_en, "Настройки сохранены", "Settings saved").to_owned(),
+                false,
+            ));
+        }
+        Err(e) => {
+            state.status_message = Some((
+                format!(
+                    "{}: {e}",
+                    tr_set(
+                        is_en,
+                        "Ошибка сохранения настроек",
+                        "Failed to save settings"
+                    )
+                ),
+                true,
+            ));
+        }
+    }
+}
+
+fn locale_follows_launcher(launcher_locale: &str, mc_locale: &str) -> bool {
+    mq_meta::launcher_locale_to_mc_locale(launcher_locale).eq_ignore_ascii_case(mc_locale)
+}
+
+fn reconcile_ram(min: &mut u32, max: &mut u32, min_changed: bool) {
+    if *min > *max {
+        if min_changed {
+            *max = *min;
+        } else {
+            *min = *max;
+        }
+    }
+}
+
 fn rollback_backup_exists(exe: &std::path::Path) -> bool {
     if exe.with_extension("old").exists() {
         return true;
@@ -3112,6 +3260,145 @@ fn rollback_backup_exists(exe: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_locale_leaves_explicit_game_language_alone() {
+        assert!(locale_follows_launcher("ru", "ru_ru"));
+        assert!(locale_follows_launcher("en", "en_us"));
+        assert!(!locale_follows_launcher("ru", "uk_ua"));
+    }
+
+    #[test]
+    fn changing_either_ram_endpoint_never_produces_an_invalid_range() {
+        let (mut min, mut max) = (8192, 4096);
+        reconcile_ram(&mut min, &mut max, true);
+        assert_eq!((min, max), (8192, 8192));
+        max = 2048;
+        reconcile_ram(&mut min, &mut max, false);
+        assert_eq!((min, max), (2048, 2048));
+    }
+
+    #[test]
+    fn glass_slider_supports_keyboard_endpoints() {
+        let ctx = egui::Context::default();
+        let theme = ThemeConfig::default();
+        let tokens = Tokens::from_config(&theme);
+        let style = ThemeStyleParams::from_config(&theme);
+        let mut value = 0.5;
+        for key in [
+            None,
+            Some(egui::Key::End),
+            Some(egui::Key::ArrowLeft),
+            Some(egui::Key::Home),
+        ] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(375.0, 180.0),
+                )),
+                ..Default::default()
+            };
+            if let Some(key) = key {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = liquid_glass_slider(
+                        ui,
+                        "qa_keyboard_slider",
+                        &mut value,
+                        0.0..=1.0,
+                        2,
+                        "",
+                        &tokens,
+                        &style,
+                        150.0,
+                    );
+                    if key.is_none() {
+                        response.request_focus();
+                    }
+                });
+            });
+            match key {
+                Some(egui::Key::End) => assert_eq!(value, 1.0),
+                Some(egui::Key::ArrowLeft) => assert!(value < 1.0 && value > 0.0),
+                Some(egui::Key::Home) => assert_eq!(value, 0.0),
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn locale_search_and_save_fit_narrow_hidpi_settings_view() {
+        use crate::components::registry::{begin_frame, end_frame, last_snapshot};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = mq_core::MqPaths::with_root(tmp.path().to_path_buf());
+        let config = mq_core::AppConfig::default();
+        let pool = std::sync::Arc::new(mq_sched::ComputePool::new(2));
+        let mut state = UiState::new(paths, config, pool).expect("ui state");
+        for (width, scale, locale) in [(430.0_f32, 1.0_f32, "ru"), (650.0, 1.5, "en")] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            state.config.launcher_locale = locale.to_owned();
+            let mut view = SettingsView {
+                active_section: Some(SettingsSection::Localization),
+                ..Default::default()
+            };
+            for i in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 720.0),
+                    )),
+                    time: Some(i as f64 * 0.15),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    begin_frame(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        view.ui(ui, &mut state);
+                    });
+                    end_frame(ctx, i);
+                });
+            }
+            let snapshot = last_snapshot(&ctx).expect("settings snapshot");
+            let search = snapshot
+                .elements
+                .iter()
+                .find(|e| e.id == "mc_locale_search")
+                .expect("actual locale input registered");
+            assert!(
+                search.visible && !search.clipped,
+                "locale search clipped at {width} logical points: {:?}",
+                search.rect
+            );
+            assert!(
+                search.rect.h >= 28.0,
+                "input target height: {:?}",
+                search.rect
+            );
+            assert!(
+                search.rect.x + search.rect.w <= width + 1.0,
+                "locale input extends beyond window"
+            );
+            let save = snapshot
+                .elements
+                .iter()
+                .find(|e| e.label == tr("btn_save", locale))
+                .expect("Save button");
+            assert!(
+                save.visible && !save.clipped,
+                "Save must stay visible above the settings scroll"
+            );
+        }
+    }
 
     #[test]
     fn rollback_backup_detects_both_windows_exe_old_and_unix_old() {

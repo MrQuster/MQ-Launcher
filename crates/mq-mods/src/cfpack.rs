@@ -31,7 +31,7 @@ use crate::curseforge::{
     compute_curseforge_cdn_fallback_url, compute_curseforge_fingerprint_file,
     expand_curseforge_cdn_urls, CurseForgeClient, CurseForgeModDetails,
 };
-use crate::lockfile::{ModLockEntry, ModLockFile};
+use crate::lockfile::{content_commit_mutex, ModLockEntry, ModLockFile};
 use crate::models::{BlockedDownload, LockSource, ProjectKind, ProjectVersion};
 use crate::zip_safe::{
     extract_zip_prefix_safely, link_or_copy_cas_blob, stream_hash_file_sha1_sha512,
@@ -527,6 +527,8 @@ pub async fn install_curseforge_modpack(
         .await
         .map_err(|e| MqError::Internal(e.to_string()))??;
 
+    let mutex = content_commit_mutex(instance_dir);
+    let _guard = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut lockfile = ModLockFile::load_for_instance(instance_dir);
     let mut installed_files = Vec::with_capacity(verified_entries.len());
 
@@ -550,7 +552,9 @@ pub async fn install_curseforge_modpack(
         installed_files.push(item.dest_path);
     }
 
-    let _ = lockfile.save_for_instance(instance_dir);
+    lockfile
+        .save_for_instance(instance_dir)
+        .map_err(|e| MqError::Internal(format!("Не удалось сохранить сведения о сборке: {e}")))?;
 
     let mc_version = manifest.minecraft.version.clone();
     Ok(CurseForgeInstallOutcome {
@@ -666,7 +670,7 @@ impl BlockedDownloadsWatcher {
     /// the target subfolder of `instance_dir`, updates `.mq-lock.json`, and decrements `remaining_count()`.
     pub fn ingest_dropped_file(&mut self, candidate_path: &Path) -> MqResult<Option<PathBuf>> {
         if self.pending.is_empty()
-            || !candidate_path.is_file()
+            || !fs::symlink_metadata(candidate_path).is_ok_and(|m| m.is_file())
             || Self::is_partial_download_path(candidate_path)
         {
             return Ok(None);
@@ -714,11 +718,22 @@ impl BlockedDownloadsWatcher {
             return Ok(None);
         };
 
-        let item = self.pending.remove(idx);
+        // Preserve the source and pending item until both file placement and
+        // lock metadata succeed. A transient I/O error must be safely retryable.
+        let item = self.pending[idx].clone();
+        let mutex = content_commit_mutex(&self.instance_dir);
+        let _guard = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
         let dest_path =
             validate_archive_entry_path(&self.instance_dir, &item.target_rel_path, None)?;
-
-        atomic_move_file(candidate_path, &dest_path)?;
+        let same_file = candidate_path == dest_path
+            || (candidate_path
+                .canonicalize()
+                .ok()
+                .zip(dest_path.canonicalize().ok())
+                .is_some_and(|(a, b)| a == b));
+        if !same_file {
+            stage_verified_copy(candidate_path, &dest_path, actual_sha1, actual_sha512)?;
+        }
 
         // Update `.mq-lock.json`
         let norm_rel = item.target_rel_path.replace('\\', "/");
@@ -746,9 +761,26 @@ impl BlockedDownloadsWatcher {
                 kind,
             },
         );
-        let _ = lock.save_for_instance(&self.instance_dir);
+        lock.save_for_instance(&self.instance_dir).map_err(|e| {
+            MqError::Internal(format!(
+                "Не удалось сохранить сведения о ручной загрузке: {e}"
+            ))
+        })?;
 
+        self.pending.remove(idx);
         self.completed.insert(item.file_id, dest_path.clone());
+        // Copy + commit removes the source only when it still contains the
+        // verified bytes. If cleanup fails, keeping the original is safer than
+        // pretending a partially committed operation succeeded.
+        if !same_file
+            && fs::symlink_metadata(candidate_path).is_ok_and(|m| m.is_file())
+            && stream_hash_file_sha1_sha512(candidate_path)
+                .is_ok_and(|(a, b, _)| a == actual_sha1 && b == actual_sha512)
+        {
+            if let Err(error) = remove_file_with_retry(candidate_path) {
+                tracing::warn!("Manual download installed but source retained: {error}");
+            }
+        }
         Ok(Some(dest_path))
     }
 
@@ -770,7 +802,9 @@ impl BlockedDownloadsWatcher {
                 break;
             }
             let path = entry.path();
-            if !path.is_file() || Self::is_partial_download_path(&path) {
+            if !entry.file_type().is_ok_and(|t| t.is_file())
+                || Self::is_partial_download_path(&path)
+            {
                 continue;
             }
             if let Some(dest) = self.ingest_dropped_file(&path)? {
@@ -805,38 +839,47 @@ impl BlockedDownloadsWatcher {
     }
 }
 
-/// Atomically moves `src` to `dst`, retrying transient Windows locks and falling back to a unique
-/// temporary file + `rename_with_retry` + `remove_file_with_retry` across drives (`EXDEV`).
-fn atomic_move_file(src: &Path, dst: &Path) -> MqResult<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    if dst.exists() && dst != src {
-        let _ = remove_file_with_retry(dst);
-    }
-    if rename_with_retry(src, dst).is_ok() {
-        return Ok(());
-    }
-
+/// Stage an independent copy in the destination directory, verify the copied
+/// bytes against those already checked, and atomically replace the destination.
+/// Do not remove the source before lockfile commit, and never pre-delete dst.
+fn stage_verified_copy(
+    src: &Path,
+    dst: &Path,
+    expected_sha1: Sha1Digest,
+    expected_sha512: Sha512Digest,
+) -> MqResult<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let seq = ATOMIC_MOVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_dst = parent.join(format!(
         ".{fname}.{}.{seq}.mq-atomic.tmp",
         std::process::id()
     ));
-
-    if let Err(err) = fs::copy(src, &tmp_dst) {
+    let mut created = false;
+    let result = (|| -> MqResult<()> {
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_dst)?;
+        created = true;
+        let mut input = File::open(src)?;
+        std::io::copy(&mut input, &mut out)?;
+        out.sync_all()?;
+        drop(out);
+        let (sha1, sha512, _) = stream_hash_file_sha1_sha512(&tmp_dst)?;
+        if sha1 != expected_sha1 || sha512 != expected_sha512 {
+            return Err(MqError::Archive(
+                "Manual download changed while being copied; retry".into(),
+            ));
+        }
+        rename_with_retry(&tmp_dst, dst)?;
+        Ok(())
+    })();
+    if result.is_err() && created {
         let _ = remove_file_with_retry(&tmp_dst);
-        return Err(MqError::Io(err));
     }
-    if let Err(err) = rename_with_retry(&tmp_dst, dst) {
-        let _ = remove_file_with_retry(&tmp_dst);
-        return Err(MqError::Io(err));
-    }
-    let _ = remove_file_with_retry(src);
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -1195,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_move_file_overwrites_existing_readonly_destination() {
+    fn stage_verified_copy_overwrites_existing_readonly_destination_without_early_source_delete() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("downloaded.jar");
         let dst = tmp.path().join("mods").join("existing.jar");
@@ -1207,8 +1250,118 @@ mod tests {
         perms.set_readonly(true);
         fs::set_permissions(&dst, perms).unwrap();
 
-        atomic_move_file(&src, &dst).expect("atomic_move_file must overwrite read-only dst");
-        assert!(!src.exists());
+        let (sha1, sha512, _) = stream_hash_file_sha1_sha512(&src).unwrap();
+        stage_verified_copy(&src, &dst, sha1, sha512)
+            .expect("stage copy must overwrite read-only dst");
+        assert!(src.exists(), "source must survive before lockfile commit");
         assert_eq!(fs::read(&dst).unwrap(), b"new-mod-bytes");
+    }
+
+    fn test_blocked() -> BlockedDownload {
+        BlockedDownload {
+            project_id: "qa-project".into(),
+            file_id: "qa-file".into(),
+            project_title: "QA fixture".into(),
+            filename: "fixture.jar".into(),
+            webpage_url: String::new(),
+            expected_size: 7,
+            expected_sha1: None,
+            expected_fingerprint: None,
+            target_rel_path: "mods/fixture.jar".into(),
+        }
+    }
+
+    #[test]
+    fn watcher_destination_failure_retains_pending_and_source_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = tmp.path().join("instance");
+        let dl = tmp.path().join("downloads");
+        fs::create_dir_all(&instance).unwrap();
+        fs::create_dir_all(&dl).unwrap();
+        let source = dl.join("fixture.jar");
+        fs::write(&source, b"fixture").unwrap();
+        // A regular file instead of the mods directory reproduces failure even as root.
+        let blocked_parent = instance.join("mods");
+        fs::write(&blocked_parent, b"keep").unwrap();
+        let mut watcher = BlockedDownloadsWatcher::new(&instance, &dl, vec![test_blocked()]);
+        assert!(watcher.ingest_dropped_file(&source).is_err());
+        assert_eq!(watcher.remaining_count(), 1);
+        assert_eq!(watcher.completed_count(), 0);
+        assert_eq!(fs::read(&source).unwrap(), b"fixture");
+        assert_eq!(fs::read(&blocked_parent).unwrap(), b"keep");
+        fs::remove_file(blocked_parent).unwrap();
+        assert!(watcher.ingest_dropped_file(&source).unwrap().is_some());
+        assert!(watcher.is_complete());
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(instance.join("mods/fixture.jar")).unwrap(),
+            b"fixture"
+        );
+        assert!(ModLockFile::load_for_instance(&instance)
+            .entries
+            .contains_key("qa-project"));
+    }
+
+    #[test]
+    fn watcher_lock_commit_failure_preserves_source_and_pending_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = tmp.path().join("instance");
+        let dl = tmp.path().join("downloads");
+        fs::create_dir_all(&instance).unwrap();
+        fs::create_dir_all(&dl).unwrap();
+        let source = dl.join("fixture.jar");
+        fs::write(&source, b"fixture").unwrap();
+        let lock = instance.join(crate::lockfile::LOCKFILE_NAME);
+        fs::create_dir(&lock).unwrap();
+        let mut watcher = BlockedDownloadsWatcher::new(&instance, &dl, vec![test_blocked()]);
+        assert!(watcher.ingest_dropped_file(&source).is_err());
+        assert_eq!(watcher.remaining_count(), 1);
+        assert_eq!(watcher.completed_count(), 0);
+        assert_eq!(fs::read(&source).unwrap(), b"fixture");
+        fs::remove_dir(&lock).unwrap();
+        assert!(watcher.ingest_dropped_file(&source).unwrap().is_some());
+        assert!(watcher.is_complete());
+        assert!(!source.exists());
+        assert!(ModLockFile::load_for_instance(&instance)
+            .entries
+            .contains_key("qa-project"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_rejects_symlink_candidate_and_same_file_never_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = tmp.path().join("instance");
+        let dl = tmp.path().join("downloads");
+        fs::create_dir_all(instance.join("mods")).unwrap();
+        fs::create_dir_all(&dl).unwrap();
+        let source = dl.join("fixture.jar");
+        let target = tmp.path().join("source-target");
+        fs::write(&target, b"fixture").unwrap();
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        let mut watcher = BlockedDownloadsWatcher::new(&instance, &dl, vec![test_blocked()]);
+        assert!(watcher.ingest_dropped_file(&source).unwrap().is_none());
+        assert_eq!(watcher.remaining_count(), 1);
+        assert_eq!(fs::read(&target).unwrap(), b"fixture");
+        let installed = instance.join("mods/fixture.jar");
+        fs::write(&installed, b"fixture").unwrap();
+        // An explicit drop of an already-installed matching file just records metadata.
+        assert!(watcher.ingest_dropped_file(&installed).unwrap().is_some());
+        assert_eq!(fs::read(&installed).unwrap(), b"fixture");
+        assert!(watcher.is_complete());
+    }
+
+    #[test]
+    fn stage_copy_hash_failure_keeps_old_destination_and_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source.jar");
+        let dst = tmp.path().join("dest.jar");
+        fs::write(&src, b"good bytes").unwrap();
+        fs::write(&dst, b"old destination").unwrap();
+        let (sha1, sha512, _) = stream_hash_file_sha1_sha512(&src).unwrap();
+        fs::write(&src, b"changed bytes").unwrap();
+        assert!(stage_verified_copy(&src, &dst, sha1, sha512).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"changed bytes");
+        assert_eq!(fs::read(&dst).unwrap(), b"old destination");
     }
 }

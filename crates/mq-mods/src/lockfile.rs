@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -12,6 +13,38 @@ use serde::{Deserialize, Serialize};
 use crate::models::{LockSource, ProjectKind};
 
 pub const LOCKFILE_NAME: &str = ".mq-lock.json";
+
+/// Short-lived per-instance guard for synchronous content placement + lockfile
+/// read/modify/write. Downloading remains concurrent; never retain this guard
+/// across .await. Canonical paths coalesce equivalent spellings.
+pub(crate) fn content_commit_mutex(root: &Path) -> Arc<Mutex<()>> {
+    type Registry = HashMap<PathBuf, Weak<Mutex<()>>>;
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut registry = REGISTRY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(lock) = registry.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    registry.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::new(Mutex::new(()));
+    registry.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+/// Public file helpers may receive either a content subfolder or custom root.
+pub(crate) fn content_root(target: &Path) -> &Path {
+    if matches!(
+        target.file_name().and_then(|s| s.to_str()),
+        Some("mods" | "resourcepacks" | "shaderpacks")
+    ) {
+        target.parent().unwrap_or(target)
+    } else {
+        target
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModLockFile {

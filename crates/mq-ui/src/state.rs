@@ -111,8 +111,8 @@ pub enum UiWorkerResponse {
         result: Result<Vec<crate::catalog_flow::UpdateCandidate>, String>,
     },
     ManualProgress {
-        pending: Vec<mq_mods::BlockedDownload>,
-        newly_done: Vec<String>,
+        generation: u64,
+        result: Result<(Vec<mq_mods::BlockedDownload>, Vec<String>, Option<String>), String>,
     },
     ScanModsResults {
         mods: Vec<InstalledModEntry>,
@@ -137,16 +137,37 @@ pub enum UiWorkerResponse {
         latest_release: Option<String>,
         versions: Vec<(String, String)>,
     },
-    InstanceInstallStarted(InstanceId),
-    InstanceInstallCompleted(InstanceId),
+    InstanceInstallStarted {
+        instance_id: InstanceId,
+        epoch: u64,
+    },
+    InstanceInstallCompleted {
+        instance_id: InstanceId,
+        epoch: u64,
+    },
     InstanceError {
         instance_id: InstanceId,
         error: String,
+    },
+    InstanceMaintenanceError {
+        instance_id: InstanceId,
+        epoch: u64,
+        error: String,
+    },
+    InstanceMaintenanceFinished {
+        instance_id: InstanceId,
+        epoch: u64,
     },
     GameStarted(InstanceId),
     GamePid {
         instance_id: InstanceId,
         pid: u32,
+    },
+    StopGameFailed {
+        instance_id: InstanceId,
+        pid: u32,
+        attempt: Option<Arc<std::sync::atomic::AtomicBool>>,
+        error: String,
     },
     GameExited {
         instance_id: InstanceId,
@@ -197,10 +218,14 @@ pub enum UiWorkerResponse {
         result: Result<Vec<std::path::PathBuf>, String>,
     },
     MsaDeviceCodeReady {
+        attempt: u64,
         verification_uri: String,
         user_code: String,
     },
-    MsaLoginFinished(Result<String, String>),
+    MsaLoginFinished {
+        attempt: u64,
+        result: Result<Box<mq_auth::AccountProfile>, String>,
+    },
     DiscordRpcFinished(Option<mq_launch::DiscordRpcClient>),
     WorldBackedUp {
         instance_id: InstanceId,
@@ -290,6 +315,7 @@ pub enum UiWorkerCommand {
         preview: crate::catalog_flow::ModpackPreview,
     },
     PollManual {
+        generation: u64,
         dropped: Vec<std::path::PathBuf>,
     },
     PickImportArchive,
@@ -468,6 +494,9 @@ pub struct UiState {
     pub stopped_by_user: HashSet<InstanceId>,
     pub is_launching: bool,
     pub installing_instance: Option<InstanceId>,
+    /// A cancelled maintenance worker may still be cleaning up. Keep this
+    /// reservation until its task has actually joined, not just until UI cancel.
+    pub(crate) maintenance_worker: Option<(InstanceId, u64)>,
     pub installing_operation: Option<String>,
     pub last_failed_install_instance: Option<InstanceId>,
     pub install_error: Option<String>,
@@ -492,6 +521,11 @@ pub struct UiState {
     pub updates: crate::catalog_flow::UpdatesState,
     pub manual: crate::catalog_flow::ManualDownloadState,
     pub manual_watcher: Option<crate::catalog_ops::SharedWatcher>,
+    /// Each installation's manual file list retains its own destination instance.
+    manual_queue: VecDeque<(InstanceId, Vec<mq_mods::BlockedDownload>)>,
+    pub(crate) manual_generation: u64,
+    pub(crate) manual_poll_in_flight: bool,
+    pub(crate) manual_queued_drops: Vec<std::path::PathBuf>,
     pub install_seq: u64,
 
     // Dialogs & Versions
@@ -530,6 +564,8 @@ pub struct UiState {
     pub pending_update_error: Option<String>,
     pub ely_auth_url: Option<String>,
     pub ely_login_done: Option<Result<String, String>>,
+    msa_attempt_seq: u64,
+    msa_active_attempt: Option<u64>,
     pub msa_device_code: Option<(String, String)>,
     pub msa_login_done: Option<Result<String, String>>,
 
@@ -581,7 +617,85 @@ pub struct UiState {
     pub computing_world_sizes: HashSet<InstanceId>,
 }
 
+/// Stage local account edits and commit only after successful atomic persistence.
+/// This keeps selection/profile data unchanged after a failed filesystem write.
+fn commit_account_store(
+    store: &mut AccountStore,
+    paths: &MqPaths,
+    change: impl FnOnce(&mut AccountStore) -> MqResult<()>,
+) -> MqResult<()> {
+    let mut staged = store.clone();
+    change(&mut staged)?;
+    staged.save(paths)?;
+    *store = staged;
+    Ok(())
+}
+
+/// Report failed process termination without pretending the owned game exited.
+/// The attempt pointer tags the exact launch so a delayed failure cannot attach
+/// an old PID to an instance that was closed and started again.
+pub(crate) fn request_game_stop(
+    pid: u32,
+    instance_id: InstanceId,
+    attempt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    resp_tx: flume::Sender<UiWorkerResponse>,
+) {
+    std::thread::spawn(move || {
+        if let Err(error) = mq_launch::kill_process_tree(pid) {
+            let _ = resp_tx.send(UiWorkerResponse::StopGameFailed {
+                instance_id,
+                pid,
+                attempt,
+                error: error.to_string(),
+            });
+        }
+    });
+}
+
 impl UiState {
+    pub fn commit_account_change(
+        &mut self,
+        change: impl FnOnce(&mut AccountStore) -> MqResult<()>,
+    ) -> MqResult<()> {
+        commit_account_store(&mut self.accounts, &self.paths, change)
+    }
+
+    /// Each Microsoft device flow owns a distinct response generation.
+    pub fn begin_msa_login(&mut self) -> u64 {
+        self.msa_attempt_seq = self.msa_attempt_seq.wrapping_add(1);
+        self.msa_active_attempt = Some(self.msa_attempt_seq);
+        self.msa_device_code = None;
+        self.msa_login_done = None;
+        self.msa_attempt_seq
+    }
+
+    pub fn cancel_msa_login(&mut self) {
+        self.msa_active_attempt = None;
+        self.msa_device_code = None;
+        self.msa_login_done = None;
+    }
+
+    /// Launch flags remain registered until the specific worker reports a
+    /// terminal outcome. A running process is not a preparation in progress.
+    pub fn has_pending_launch(&self) -> bool {
+        self.launch_cancel_flags
+            .keys()
+            .any(|id| !self.running_instances.contains_key(id))
+    }
+
+    pub fn refresh_launching_state(&mut self) {
+        self.is_launching = self.has_pending_launch();
+    }
+
+    fn finish_pending_launch(&mut self, id: &InstanceId) {
+        if !self.running_instances.contains_key(id) {
+            self.launch_cancel_flags.remove(id);
+            self.game_session_starts.remove(id);
+            self.stopped_by_user.remove(id);
+        }
+        self.refresh_launching_state();
+    }
+
     pub fn new(
         paths: MqPaths,
         config: AppConfig,
@@ -652,6 +766,7 @@ impl UiState {
             stopped_by_user: HashSet::new(),
             is_launching: false,
             installing_instance: None,
+            maintenance_worker: None,
             installing_operation: None,
             last_failed_install_instance: None,
             install_error: None,
@@ -672,6 +787,10 @@ impl UiState {
             updates: crate::catalog_flow::UpdatesState::default(),
             manual: crate::catalog_flow::ManualDownloadState::default(),
             manual_watcher: None,
+            manual_queue: VecDeque::new(),
+            manual_generation: 0,
+            manual_poll_in_flight: false,
+            manual_queued_drops: Vec::new(),
             install_seq: 0,
             show_create_instance_dialog: false,
             create_inst_name: String::new(),
@@ -698,6 +817,8 @@ impl UiState {
             pending_update_error: None,
             ely_auth_url: None,
             ely_login_done: None,
+            msa_attempt_seq: 0,
+            msa_active_attempt: None,
             msa_device_code: None,
             msa_login_done: None,
             install_status_cache: RefCell::new(HashMap::new()),
@@ -923,6 +1044,26 @@ impl UiState {
         instance_id: &InstanceId,
         blocked: Vec<mq_mods::BlockedDownload>,
     ) {
+        if blocked.is_empty() {
+            return;
+        }
+        // Do not overwrite an existing blocked-download session or its watcher
+        // just because another catalog/modpack installation finished.
+        if !self.manual.pending.is_empty() || self.manual_poll_in_flight {
+            self.manual_queue.push_back((instance_id.clone(), blocked));
+            self.manual.open = true;
+            return;
+        }
+        self.activate_manual_dialog(instance_id, blocked);
+    }
+
+    fn activate_manual_dialog(
+        &mut self,
+        instance_id: &InstanceId,
+        blocked: Vec<mq_mods::BlockedDownload>,
+    ) {
+        self.manual_generation = self.manual_generation.wrapping_add(1);
+        self.manual_queued_drops.clear();
         let instance_dir = self.paths.instance_dir(instance_id.as_str());
         let watch_dir =
             crate::catalog_flow::default_downloads_dir().unwrap_or_else(|| self.paths.temp_dir());
@@ -940,9 +1081,92 @@ impl UiState {
         )));
     }
 
+    fn advance_manual_dialog(&mut self) {
+        if self.manual.pending.is_empty() && !self.manual_poll_in_flight {
+            if let Some((id, blocked)) = self.manual_queue.pop_front() {
+                self.activate_manual_dialog(&id, blocked);
+            }
+        }
+    }
+
+    pub fn manual_pending_count(&self) -> usize {
+        self.manual.remaining()
+            + self
+                .manual_queue
+                .iter()
+                .map(|(_, files)| files.len())
+                .sum::<usize>()
+    }
+
+    /// Explicit removal is only safe between watcher rounds; a currently
+    /// copying file must finish before rebuilding the watcher.
+    pub fn remove_manual_pending(&mut self, index: usize) {
+        if self.manual_poll_in_flight {
+            self.status_message = Some((
+                "Дождитесь завершения текущей проверки файлов.".into(),
+                false,
+            ));
+            return;
+        }
+        if index >= self.manual.pending.len() {
+            return;
+        }
+        self.manual.pending.remove(index);
+        self.manual_generation = self.manual_generation.wrapping_add(1);
+        self.manual_queued_drops.clear();
+        if self.manual.pending.is_empty() {
+            self.manual.open = false;
+            self.manual_watcher = None;
+            self.advance_manual_dialog();
+            return;
+        }
+        let slug = self
+            .instances
+            .iter()
+            .find(|i| {
+                i.id.as_str() == self.manual.instance_label || i.name == self.manual.instance_label
+            })
+            .map(|i| i.id.as_str().to_owned())
+            .unwrap_or_else(|| self.manual.instance_label.clone());
+        if InstanceId::is_valid_slug(&slug) {
+            let watch_dir = crate::catalog_flow::default_downloads_dir()
+                .unwrap_or_else(|| self.paths.temp_dir());
+            self.manual_watcher = Some(Arc::new(parking_lot::Mutex::new(
+                mq_mods::BlockedDownloadsWatcher::new(
+                    self.paths.instance_dir(&slug),
+                    watch_dir,
+                    self.manual.pending.clone(),
+                ),
+            )));
+        } else {
+            self.manual_watcher = None;
+        }
+    }
+
     /// Non-blocking drain of background worker events (up to 256 events per frame).
     pub fn drain_events(&mut self) {
         while let Ok(resp) = self.resp_receiver.try_recv() {
+            let resp = match resp {
+                UiWorkerResponse::InstanceMaintenanceError {
+                    instance_id,
+                    epoch,
+                    error,
+                } => {
+                    if epoch != self.cancel_epoch.epoch()
+                        || self.maintenance_worker.as_ref() != Some(&(instance_id.clone(), epoch))
+                    {
+                        continue;
+                    }
+                    UiWorkerResponse::InstanceError { instance_id, error }
+                }
+                UiWorkerResponse::InstanceMaintenanceFinished { instance_id, epoch } => {
+                    if self.maintenance_worker.as_ref() == Some(&(instance_id, epoch)) {
+                        self.maintenance_worker = None;
+                    }
+                    continue;
+                }
+                other => other,
+            };
             match resp {
                 UiWorkerResponse::CatalogResults(page) => {
                     self.catalog.apply_page(page);
@@ -1032,11 +1256,39 @@ impl UiState {
                 UiWorkerResponse::ImportArchivePicked(path) => {
                     self.picked_import_path = path;
                 }
-                UiWorkerResponse::ManualProgress {
-                    pending,
-                    newly_done,
-                } => {
-                    self.manual.apply_progress(pending, newly_done);
+                UiWorkerResponse::ManualProgress { generation, result } => {
+                    // A stale result must never overwrite another instance's
+                    // pending list. Polls are serialized for each current watcher.
+                    if generation == self.manual_generation {
+                        self.manual_poll_in_flight = false;
+                        match result {
+                            Ok((pending, newly_done, error)) => {
+                                self.manual.message = None;
+                                self.manual.apply_progress(pending, newly_done);
+                                if let Some(error) = error {
+                                    self.manual.message = Some(error);
+                                }
+                            }
+                            Err(error) => {
+                                self.manual.message = Some(error);
+                            }
+                        }
+                        // Only retry queued drops with the watcher that owned
+                        // them. Completing it must not route a dropped file to
+                        // the next modpack (which may have an identical filename).
+                        let dropped = std::mem::take(&mut self.manual_queued_drops);
+                        if self.manual.pending.is_empty() {
+                            self.advance_manual_dialog();
+                            if !dropped.is_empty() {
+                                self.status_message = Some(("Предыдущий список загрузок завершён. Непроверенные файлы оставлены на месте.".into(), false));
+                            }
+                        } else if self.manual_watcher.is_some() && !dropped.is_empty() {
+                            let _ = self.cmd_sender.send(UiWorkerCommand::PollManual {
+                                generation,
+                                dropped,
+                            });
+                        }
+                    }
                 }
                 UiWorkerResponse::IconLoaded { url, image } => {
                     self.catalog.icons.insert(
@@ -1110,7 +1362,18 @@ impl UiState {
                     }
                     self.is_fetching_manifest = false;
                 }
-                UiWorkerResponse::InstanceInstallStarted(id) => {
+                UiWorkerResponse::InstanceInstallStarted {
+                    instance_id: id,
+                    epoch,
+                } => {
+                    if epoch != self.cancel_epoch.epoch()
+                        || self
+                            .installing_instance
+                            .as_ref()
+                            .is_some_and(|other| other != &id)
+                    {
+                        continue;
+                    }
                     self.invalidate_install_cache(Some(&id));
                     self.installing_instance = Some(id);
                     self.last_failed_install_instance = None;
@@ -1121,15 +1384,25 @@ impl UiState {
                     self.download_speed_history.clear();
                     self.current_install_stage = InstallStage::Manifest;
                 }
-                UiWorkerResponse::InstanceInstallCompleted(id) => {
+                UiWorkerResponse::InstanceInstallCompleted {
+                    instance_id: id,
+                    epoch,
+                } => {
                     self.invalidate_install_cache(Some(&id));
-                    if self.installing_instance.as_ref() == Some(&id) {
-                        self.installing_instance = None;
+                    if epoch != self.cancel_epoch.epoch() {
+                        // A cancelled generation's late result cannot close a
+                        // newly started installation, including the same instance.
+                        continue;
                     }
-                    let op = self
-                        .installing_operation
-                        .take()
-                        .unwrap_or_else(|| "Установка инстанса".to_string());
+                    let owns_install = self.installing_instance.as_ref() == Some(&id);
+                    let op = if owns_install {
+                        self.installing_instance = None;
+                        self.installing_operation
+                            .take()
+                            .unwrap_or_else(|| "Установка инстанса".to_string())
+                    } else {
+                        "Установка инстанса".to_string()
+                    };
                     let (inst_title, inst_detail) =
                         self.instances.iter().find(|i| i.id == id).map_or_else(
                             || (id.as_str().to_string(), op.clone()),
@@ -1147,19 +1420,34 @@ impl UiState {
                         DownloadHistoryStatus::Completed,
                         Some(id),
                     );
-                    self.install_eta_secs = None;
-                    self.active_phase = None;
-                    self.phase_progress = None;
-                    self.status_message = Some(("Инстанс успешно установлен".to_string(), false));
+                    if owns_install || self.installing_instance.is_none() {
+                        self.install_eta_secs = None;
+                        self.active_phase = None;
+                        self.phase_progress = None;
+                        self.status_message =
+                            Some(("Инстанс успешно установлен".to_string(), false));
+                    }
+                }
+                UiWorkerResponse::InstanceMaintenanceError { .. }
+                | UiWorkerResponse::InstanceMaintenanceFinished { .. } => {
+                    unreachable!("maintenance responses normalized above")
                 }
                 UiWorkerResponse::InstanceError { instance_id, error } => {
                     self.invalidate_install_cache(Some(&instance_id));
-                    self.installing_instance = None;
+                    let was_launching = self.launch_cancel_flags.contains_key(&instance_id)
+                        && !self.running_instances.contains_key(&instance_id);
+                    self.finish_pending_launch(&instance_id);
+                    let op = if self.installing_instance.as_ref() == Some(&instance_id) {
+                        self.installing_instance = None;
+                        self.installing_operation
+                            .take()
+                            .unwrap_or_else(|| "Установка инстанса".to_string())
+                    } else if was_launching {
+                        "Запуск инстанса".to_string()
+                    } else {
+                        "Установка инстанса".to_string()
+                    };
                     self.last_failed_install_instance = Some(instance_id.clone());
-                    let op = self
-                        .installing_operation
-                        .take()
-                        .unwrap_or_else(|| "Установка инстанса".to_string());
                     let inst_title = self
                         .instances
                         .iter()
@@ -1172,14 +1460,13 @@ impl UiState {
                         DownloadHistoryStatus::Failed,
                         Some(instance_id),
                     );
-                    self.is_launching = false;
+                    self.refresh_launching_state();
                     self.install_error = Some(error.clone());
                     let stage = self.current_install_stage;
                     self.detailed_install_error = Some(InstallError::from_error_str(stage, &error));
                     self.status_message = Some((error, true));
                 }
                 UiWorkerResponse::GameStarted(id) => {
-                    self.is_launching = false;
                     if self
                         .launch_cancel_flags
                         .get(&id)
@@ -1189,6 +1476,10 @@ impl UiState {
                     }
                     self.game_running = true;
                     self.running_instances.entry(id.clone()).or_insert(None);
+                    self.game_session_starts
+                        .entry(id.clone())
+                        .or_insert_with(Instant::now);
+                    self.refresh_launching_state();
                     self.running_instance = Some(id.clone());
                     self.pending_game_started.push(id.clone());
                     if self.crash_analysis_instance.as_ref() == Some(&id) {
@@ -1204,24 +1495,58 @@ impl UiState {
                         .get(&instance_id)
                         .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
                     {
-                        std::thread::spawn(move || {
-                            let _ = mq_launch::kill_process_tree(pid);
-                        });
+                        let attempt = self.launch_cancel_flags.get(&instance_id).cloned();
+                        request_game_stop(pid, instance_id, attempt, self.resp_sender.clone());
                         continue;
                     }
                     self.running_instances
                         .insert(instance_id.clone(), Some(pid));
+                    self.refresh_launching_state();
                     self.running_pids.lock().insert(instance_id, pid);
+                }
+                UiWorkerResponse::StopGameFailed {
+                    instance_id,
+                    pid,
+                    attempt,
+                    error,
+                } => {
+                    let current_attempt = self.launch_cancel_flags.get(&instance_id);
+                    let current_pid = self.running_instances.get(&instance_id).copied().flatten();
+                    let matches = match (&attempt, current_attempt) {
+                        (Some(old), Some(current)) => Arc::ptr_eq(old, current),
+                        (None, _) => current_pid == Some(pid),
+                        _ => false,
+                    };
+                    if !matches || current_pid.is_some_and(|current| current != pid) {
+                        continue;
+                    }
+                    // A cancel during launch can race the actual PID. On a
+                    // failed kill retain ownership of the process and allow Retry Stop.
+                    if let Some(flag) = current_attempt {
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.stopped_by_user.remove(&instance_id);
+                    self.running_instances
+                        .insert(instance_id.clone(), Some(pid));
+                    self.running_pids.lock().insert(instance_id.clone(), pid);
+                    self.game_session_starts
+                        .entry(instance_id.clone())
+                        .or_insert_with(Instant::now);
+                    self.game_running = true;
+                    self.running_instance = Some(instance_id);
+                    self.refresh_launching_state();
+                    self.status_message =
+                        Some((format!("Не удалось остановить игру: {error}"), true));
                 }
                 UiWorkerResponse::GameExited {
                     instance_id,
                     exit_code,
                 } => {
                     self.launch_cancel_flags.remove(&instance_id);
-                    self.is_launching = false;
                     self.pending_game_exited
                         .push((instance_id.clone(), exit_code));
                     self.running_instances.remove(&instance_id);
+                    self.refresh_launching_state();
                     self.running_pids.lock().remove(&instance_id);
                     if let Some(start_time) = self.game_session_starts.remove(&instance_id) {
                         let dur_secs = start_time.elapsed().as_secs();
@@ -1267,13 +1592,13 @@ impl UiState {
                         }
                     }
                 }
-                UiWorkerResponse::DryRunFinished(_) => {
-                    self.is_launching = false;
+                UiWorkerResponse::DryRunFinished(instance_id) => {
+                    self.finish_pending_launch(&instance_id);
                 }
                 UiWorkerResponse::LaunchAborted(instance_id) => {
                     self.launch_cancel_flags.remove(&instance_id);
-                    self.is_launching = false;
                     self.running_instances.remove(&instance_id);
+                    self.refresh_launching_state();
                     self.running_pids.lock().remove(&instance_id);
                     self.game_session_starts.remove(&instance_id);
                     self.stopped_by_user.remove(&instance_id);
@@ -1483,15 +1808,33 @@ impl UiState {
                     }
                 },
                 UiWorkerResponse::MsaDeviceCodeReady {
+                    attempt,
                     verification_uri,
                     user_code,
                 } => {
-                    self.msa_device_code = Some((verification_uri, user_code));
+                    if self.msa_active_attempt == Some(attempt) {
+                        self.msa_device_code = Some((verification_uri, user_code));
+                    }
                 }
-                UiWorkerResponse::MsaLoginFinished(result) => {
+                UiWorkerResponse::MsaLoginFinished { attempt, result } => {
+                    if self.msa_active_attempt != Some(attempt) {
+                        continue;
+                    }
+                    self.msa_active_attempt = None;
+                    self.msa_device_code = None;
+                    // Commit to the latest UI-owned store, not a worker's stale
+                    // snapshot. A cancelled result must never change accounts.
+                    let result = result.and_then(|profile| {
+                        let username = profile.username.clone();
+                        self.commit_account_change(|staged| {
+                            staged.upsert_account(*profile, true);
+                            Ok(())
+                        })
+                        .map_err(|e| format!("Не удалось сохранить аккаунт: {e}"))?;
+                        Ok(username)
+                    });
                     match &result {
                         Ok(name) => {
-                            let _ = self.cmd_sender.send(UiWorkerCommand::RefreshAccounts);
                             self.status_message =
                                 Some((format!("Вход Microsoft выполнен: {name}"), false));
                         }
@@ -1815,6 +2158,379 @@ pub fn calculate_eta_secs(bytes_done: u64, bytes_total: u64, mib_per_sec: f64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_transaction_rolls_back_if_persistence_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let bad_root = root.path().join("not-a-directory");
+        std::fs::write(&bad_root, b"file").unwrap();
+        let bad = MqPaths::with_root(bad_root);
+        let good = MqPaths::with_root(root.path().join("good"));
+        good.ensure_dirs().unwrap();
+        let mut store = AccountStore::new();
+        store.upsert_account(mq_auth::create_offline_account("First").unwrap(), true);
+        let before = store.clone();
+        let profile = mq_auth::create_offline_account("Second").unwrap();
+        let result = commit_account_store(&mut store, &bad, |staged| {
+            staged.upsert_account(profile.clone(), true);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(store, before);
+        commit_account_store(&mut store, &good, |staged| {
+            staged.upsert_account(profile, true);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(store.active_account().unwrap().username, "Second");
+        assert_eq!(AccountStore::load_or_default(&good).unwrap(), store);
+    }
+
+    fn regression_ui_state() -> (tempfile::TempDir, UiState) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = MqPaths::with_root(temp.path());
+        paths.ensure_dirs().unwrap();
+        let state =
+            UiState::new(paths, AppConfig::default(), Arc::new(ComputePool::new(1))).unwrap();
+        (temp, state)
+    }
+
+    #[test]
+    fn msa_canceled_and_stale_responses_never_change_active_attempt_or_accounts() {
+        let (_temp, mut state) = regression_ui_state();
+        let old = state.begin_msa_login();
+        state.cancel_msa_login();
+        let current = state.begin_msa_login();
+        let canceled_profile = mq_auth::create_offline_account("Canceled").unwrap();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::MsaDeviceCodeReady {
+                attempt: old,
+                verification_uri: "https://example.invalid/old".into(),
+                user_code: "OLD".into(),
+            })
+            .unwrap();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::MsaLoginFinished {
+                attempt: old,
+                result: Err("late failure".into()),
+            })
+            .unwrap();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::MsaLoginFinished {
+                attempt: old,
+                result: Ok(Box::new(canceled_profile)),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.msa_active_attempt, Some(current));
+        assert!(state.msa_device_code.is_none());
+        assert!(state.msa_login_done.is_none());
+        assert!(state.accounts.find_account("Canceled").is_none());
+
+        state
+            .resp_sender
+            .send(UiWorkerResponse::MsaDeviceCodeReady {
+                attempt: current,
+                verification_uri: "https://example.invalid/current".into(),
+                user_code: "NEW".into(),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.msa_device_code.as_ref().unwrap().1, "NEW");
+
+        let existing = mq_auth::create_offline_account("KeptProfile").unwrap();
+        state
+            .commit_account_change(|staged| {
+                staged.upsert_account(existing, true);
+                Ok(())
+            })
+            .unwrap();
+        let completed = mq_auth::create_offline_account("NewProfile").unwrap();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::MsaLoginFinished {
+                attempt: current,
+                result: Ok(Box::new(completed)),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.msa_login_done, Some(Ok("NewProfile".into())));
+        assert!(state.msa_active_attempt.is_none());
+        assert!(state.msa_device_code.is_none());
+        assert!(state.accounts.find_account("KeptProfile").is_some());
+        assert_eq!(
+            state.accounts.active_account().unwrap().username,
+            "NewProfile"
+        );
+        assert_eq!(
+            AccountStore::load_or_default(&state.paths).unwrap(),
+            state.accounts
+        );
+
+        // A result queued after the same successful attempt is harmless.
+        state
+            .resp_sender
+            .send(UiWorkerResponse::MsaLoginFinished {
+                attempt: current,
+                result: Err("duplicate".into()),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.msa_login_done, Some(Ok("NewProfile".into())));
+    }
+
+    #[test]
+    fn launch_terminal_events_do_not_unlock_another_pending_instance() {
+        let (_temp, mut state) = regression_ui_state();
+        let running = InstanceId::new("running").unwrap();
+        let preparing = InstanceId::new("preparing").unwrap();
+        for id in [&running, &preparing] {
+            state.launch_cancel_flags.insert(
+                id.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+        }
+        state.running_instances.insert(running.clone(), Some(4242));
+        state.refresh_launching_state();
+        assert!(state.is_launching);
+        // An unrelated process exits while a new instance is being prepared.
+        state
+            .resp_sender
+            .send(UiWorkerResponse::GameExited {
+                instance_id: running.clone(),
+                exit_code: 0,
+            })
+            .unwrap();
+        state.drain_events();
+        assert!(state.is_launching);
+        assert!(state.launch_cancel_flags.contains_key(&preparing));
+        // A failed launch must release its own guard, or Retry remains disabled.
+        state
+            .resp_sender
+            .send(UiWorkerResponse::InstanceError {
+                instance_id: preparing.clone(),
+                error: "test failure".into(),
+            })
+            .unwrap();
+        state.drain_events();
+        assert!(!state.is_launching);
+        assert!(!state.launch_cancel_flags.contains_key(&preparing));
+        state.launch_cancel_flags.insert(
+            preparing.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        state.refresh_launching_state();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::DryRunFinished(preparing.clone()))
+            .unwrap();
+        state.drain_events();
+        assert!(!state.is_launching);
+        assert!(!state.launch_cancel_flags.contains_key(&preparing));
+    }
+
+    #[test]
+    fn failed_stop_retains_owned_process_and_ignores_stale_attempt() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_temp, mut state) = regression_ui_state();
+        let id = InstanceId::new("stop-test").unwrap();
+        let attempt = Arc::new(AtomicBool::new(true));
+        state
+            .launch_cancel_flags
+            .insert(id.clone(), attempt.clone());
+        state.stopped_by_user.insert(id.clone());
+        state.refresh_launching_state();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::StopGameFailed {
+                instance_id: id.clone(),
+                pid: 400,
+                attempt: Some(Arc::new(AtomicBool::new(true))),
+                error: "stale".into(),
+            })
+            .unwrap();
+        state.drain_events();
+        assert!(state.running_instances.is_empty());
+        state
+            .resp_sender
+            .send(UiWorkerResponse::StopGameFailed {
+                instance_id: id.clone(),
+                pid: 401,
+                attempt: Some(attempt.clone()),
+                error: "denied".into(),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.running_instances.get(&id), Some(&Some(401)));
+        assert!(!state.is_launching);
+        assert!(!attempt.load(Ordering::SeqCst));
+        assert!(!state.stopped_by_user.contains(&id));
+        assert!(state.status_message.as_ref().unwrap().0.contains("denied"));
+        state
+            .resp_sender
+            .send(UiWorkerResponse::GameExited {
+                instance_id: id.clone(),
+                exit_code: 0,
+            })
+            .unwrap();
+        state.drain_events();
+        assert!(!state.running_instances.contains_key(&id));
+    }
+
+    #[test]
+    fn stale_install_completion_cannot_clear_new_operation() {
+        let (_temp, mut state) = regression_ui_state();
+        let old = InstanceId::new("old-install").unwrap();
+        let current = InstanceId::new("new-install").unwrap();
+        let cancelled_epoch = state.cancel_epoch.epoch();
+        state.cancel_epoch.cancel_and_advance();
+        let current_epoch = state.cancel_epoch.epoch();
+        state.installing_instance = Some(current.clone());
+        state.installing_operation = Some("current".into());
+        state.active_phase = Some("assets".into());
+        state.install_eta_secs = Some(7);
+        state
+            .resp_sender
+            .send(UiWorkerResponse::InstanceInstallCompleted {
+                instance_id: old.clone(),
+                epoch: cancelled_epoch,
+            })
+            .unwrap();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::InstanceInstallCompleted {
+                instance_id: old,
+                epoch: current_epoch,
+            })
+            .unwrap();
+        state
+            .resp_sender
+            .send(UiWorkerResponse::InstanceInstallStarted {
+                instance_id: current.clone(),
+                epoch: cancelled_epoch,
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.installing_instance.as_ref(), Some(&current));
+        assert_eq!(state.installing_operation.as_deref(), Some("current"));
+        assert_eq!(state.active_phase.as_deref(), Some("assets"));
+        assert_eq!(state.install_eta_secs, Some(7));
+    }
+
+    #[test]
+    fn maintenance_cancel_keeps_worker_reserved_and_ignores_late_failure() {
+        let (_temp, mut state) = regression_ui_state();
+        let id = InstanceId::new("cancelled-worker").unwrap();
+        let previous = state.cancel_epoch.epoch();
+        state.maintenance_worker = Some((id.clone(), previous));
+        state.cancel_epoch.cancel_and_advance();
+        state.status_message = Some(("cancelled".into(), false));
+        state
+            .resp_sender
+            .send(UiWorkerResponse::InstanceMaintenanceError {
+                instance_id: id.clone(),
+                epoch: previous,
+                error: "stale failure".into(),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(
+            state.maintenance_worker.as_ref(),
+            Some(&(id.clone(), previous))
+        );
+        assert_eq!(state.status_message.as_ref().unwrap().0, "cancelled");
+        state
+            .resp_sender
+            .send(UiWorkerResponse::InstanceMaintenanceFinished {
+                instance_id: id,
+                epoch: previous,
+            })
+            .unwrap();
+        state.drain_events();
+        assert!(state.maintenance_worker.is_none());
+        assert!(state.install_error.is_none());
+    }
+
+    #[test]
+    fn manual_downloads_queue_preserves_other_instance_and_ignores_stale_results() {
+        let (_temp, mut state) = regression_ui_state();
+        let first = InstanceId::new("first-pack").unwrap();
+        let second = InstanceId::new("second-pack").unwrap();
+        let blocked = |name: &str| mq_mods::BlockedDownload {
+            project_id: name.into(),
+            file_id: name.into(),
+            project_title: name.into(),
+            filename: format!("{name}.jar"),
+            webpage_url: "https://www.curseforge.com/minecraft".into(),
+            expected_size: 1,
+            expected_sha1: None,
+            expected_fingerprint: None,
+            target_rel_path: format!("mods/{name}.jar"),
+        };
+        state.open_manual_dialog(&first, vec![blocked("one")]);
+        let old_generation = state.manual_generation;
+        state.open_manual_dialog(&second, vec![blocked("two")]);
+        assert_eq!(state.manual.instance_label, first.as_str());
+        assert_eq!(state.manual_pending_count(), 2);
+        state.remove_manual_pending(0);
+        assert_eq!(state.manual.instance_label, second.as_str());
+        assert_eq!(state.manual.pending[0].filename, "two.jar");
+        assert_ne!(state.manual_generation, old_generation);
+        // Late watcher response from the previous instance cannot erase the next list.
+        state
+            .resp_sender
+            .send(UiWorkerResponse::ManualProgress {
+                generation: old_generation,
+                result: Ok((vec![], vec!["one.jar".into()], None)),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.manual.pending[0].filename, "two.jar");
+        assert_eq!(state.manual_pending_count(), 1);
+    }
+
+    #[test]
+    fn queued_manual_drops_never_reach_the_next_instance() {
+        let (_temp, mut state) = regression_ui_state();
+        let first = InstanceId::new("first-pack").unwrap();
+        let next = InstanceId::new("next-pack").unwrap();
+        let blocked = mq_mods::BlockedDownload {
+            project_id: "project".into(),
+            file_id: "file".into(),
+            project_title: "Test".into(),
+            filename: "same.jar".into(),
+            webpage_url: "https://www.curseforge.com/minecraft".into(),
+            expected_size: 1,
+            expected_sha1: None,
+            expected_fingerprint: None,
+            target_rel_path: "mods/same.jar".into(),
+        };
+        state.open_manual_dialog(&first, vec![blocked.clone()]);
+        let generation = state.manual_generation;
+        state.manual_poll_in_flight = true;
+        let dropped = state.paths.temp_dir().join("same.jar");
+        state.manual_queued_drops.push(dropped);
+        state.open_manual_dialog(&next, vec![blocked]);
+        state
+            .resp_sender
+            .send(UiWorkerResponse::ManualProgress {
+                generation,
+                result: Ok((vec![], vec!["same.jar".into()], None)),
+            })
+            .unwrap();
+        state.drain_events();
+        assert_eq!(state.manual.instance_label, next.as_str());
+        assert!(state.manual_queued_drops.is_empty());
+        assert!(
+            state.cmd_receiver.try_recv().is_err(),
+            "old drop was forwarded to the next pack"
+        );
+        assert_eq!(state.manual_pending_count(), 1);
+        assert!(state.status_message.is_some());
+    }
 
     #[test]
     fn test_safe_clamp_f32_edges() {

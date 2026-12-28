@@ -1033,19 +1033,19 @@ pub fn show_animated_modal_window<R>(
     }
 
     let screen_rect = ctx.screen_rect();
+    // Use egui's actual modal focus layer, not merely a painted dimmer.
+    // This blocks keyboard focus and pointer interactions behind the window,
+    // including while its closing animation is visible.
+    let modal_layer = LayerId::new(Order::Foreground, id);
+    ctx.memory_mut(|memory| memory.set_modal_layer(modal_layer));
     let backdrop_alpha_u8 = (anim.backdrop_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     if backdrop_alpha_u8 > 0 {
         egui::Area::new(id.with("mq_modal_backdrop"))
             .fixed_pos(screen_rect.min)
             .order(Order::Middle)
-            .interactable(!anim.is_closing)
+            .interactable(true)
             .show(ctx, |ui| {
-                let sense = if anim.is_closing {
-                    Sense::hover()
-                } else {
-                    Sense::click()
-                };
-                let (rect, _) = ui.allocate_exact_size(screen_rect.size(), sense);
+                let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(backdrop_alpha_u8));
             });
@@ -1064,9 +1064,22 @@ pub fn show_animated_modal_window<R>(
     let start_idx = ctx.graphics(|g| g.get(LayerId::new(order, id)).map_or(0, |l| l.next_idx().0));
 
     push_visual_transform(ctx, pre_transform, anim.alpha);
+    // Size in logical points, so 2× scaling and tiling compositor resizes
+    // cannot strand dialog buttons below the viewport. Individual list scroll
+    // areas remain intact inside this outer fallback vertical scroll area.
+    let margin = 12.0_f32
+        .min(screen_rect.width() * 0.08)
+        .min(screen_rect.height() * 0.08);
+    let safe_rect = screen_rect.shrink(margin);
+    let max_w = (safe_rect.width() - 24.0).max(1.0);
+    let max_h = (safe_rect.height() - 64.0).max(1.0);
     let win_resp = window
         .id(id)
         .order(order)
+        .constrain_to(safe_rect)
+        .min_size([max_w.min(96.0), max_h.min(32.0)])
+        .max_size([max_w, max_h])
+        .vscroll(true)
         .fade_in(false)
         .fade_out(false)
         .show(ctx, |ui| {
@@ -1242,6 +1255,49 @@ pub fn show_animated_dropdown_popup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_modal_stays_within_viewport_with_long_content() {
+        let ctx = Context::default();
+        let id = Id::new("bounded_modal_test");
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 300.0));
+        let anim = ModalAnimState {
+            should_render: true,
+            t: 1.0,
+            alpha: 1.0,
+            scale: 1.0,
+            offset_y: 0.0,
+            backdrop_alpha: 0.6,
+            is_closing: false,
+        };
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ctx| {
+                    show_animated_modal_window(
+                        ctx,
+                        id,
+                        &anim,
+                        egui::Window::new("Large dialog")
+                            .resizable(false)
+                            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO),
+                        |ui| {
+                            for n in 0..60 {
+                                ui.label(format!("Content row {n}"));
+                            }
+                            ui.button("Last action")
+                        },
+                    );
+                },
+            );
+        }
+        let rect = ctx.memory(|m| m.area_rect(id)).expect("modal window");
+        assert!(rect.height() <= viewport.height() + 1.0, "{rect:?}");
+        assert!(rect.width() <= viewport.width() + 1.0, "{rect:?}");
+    }
     use egui::{RawInput, Vec2};
 
     fn make_input(time: f64) -> RawInput {

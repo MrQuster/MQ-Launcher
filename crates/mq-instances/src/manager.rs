@@ -1,5 +1,5 @@
 //! Lifecycle manager (`InstanceManager`) for isolated Minecraft instances: creation,
-//! atomic TOML persistence, slug/display-name lookup, deterministic listing, hardlink cloning,
+//! atomic TOML persistence, slug/display-name lookup, deterministic listing, isolated cloning with mod JAR hardlinks,
 //! and deletion.
 
 use std::fs;
@@ -277,9 +277,9 @@ impl InstanceManager {
         Ok(instances)
     }
 
-    /// Clones an existing instance (resolved by slug or display name) into a new instance
-    /// named `new_name`, linking `mods/`, `config/`, `resourcepacks/`, `shaderpacks/`, `natives/`,
-    /// and `resolved_version.json` via hardlinks with automatic file-copy fallback.
+    /// Clones an existing instance (resolved by slug or display name) into a new instance.
+    /// Installed mod JARs retain the fast hardlink optimization; mutable configuration,
+    /// world saves, options, resource packs and metadata are separate copies.
     pub fn clone_instance(
         &self,
         src_id_or_name: &str,
@@ -305,8 +305,16 @@ impl InstanceManager {
         }
 
         let src_dir = src_manifest.instance_dir(&self.paths);
-        Self::ensure_instance_subdirs(&dst_dir)?;
-        clone_tree_hardlink_or_copy(&src_dir, &dst_dir)?;
+        // Reserve this exact destination atomically. Another launcher process
+        // may have created it since the duplicate checks above.
+        fs::create_dir_all(self.paths.instances_dir())?;
+        match fs::create_dir(&dst_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(MqError::InstanceAlreadyExists(new_id.to_string()))
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         let cloned_manifest = InstanceManifest {
             id: new_id,
@@ -332,7 +340,20 @@ impl InstanceManager {
             group: src_manifest.group,
         };
 
-        self.save_instance(&cloned_manifest)?;
+        let result = (|| -> MqResult<()> {
+            Self::ensure_instance_subdirs(&dst_dir)?;
+            clone_tree_hardlink_or_copy(&src_dir, &dst_dir, &src_dir)?;
+            self.save_instance(&cloned_manifest)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // Only remove the destination this call successfully reserved.
+            // A failed copy must not leave a partial instance blocking retry.
+            if let Err(cleanup) = remove_dir_all_with_retry(&dst_dir) {
+                tracing::warn!("failed cleaning incomplete instance clone: {cleanup}");
+            }
+            return Err(error);
+        }
         Ok(cloned_manifest)
     }
 
@@ -401,9 +422,12 @@ impl InstanceManager {
     }
 }
 
-fn clone_tree_hardlink_or_copy(src_dir: &Path, dst_dir: &Path) -> MqResult<()> {
+fn clone_tree_hardlink_or_copy(src_dir: &Path, dst_dir: &Path, source_root: &Path) -> MqResult<()> {
     if !src_dir.is_dir() {
-        return Ok(());
+        return Err(MqError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "source instance directory disappeared during cloning",
+        )));
     }
 
     fs::create_dir_all(dst_dir)?;
@@ -425,12 +449,23 @@ fn clone_tree_hardlink_or_copy(src_dir: &Path, dst_dir: &Path) -> MqResult<()> {
         let file_type = entry.file_type()?;
 
         if file_type.is_dir() {
-            clone_tree_hardlink_or_copy(&src_path, &dst_path)?;
+            clone_tree_hardlink_or_copy(&src_path, &dst_path, source_root)?;
         } else if file_type.is_file() {
             if dst_path.exists() {
                 let _ = remove_file_with_retry(&dst_path);
             }
-            if fs::hard_link(&src_path, &dst_path).is_err() {
+            // An in-place write to a hardlink changes both instances.
+            // Minecraft/mods rewrite saves, configs, options and other data;
+            // only installed .jar packages in the root mods tree share an inode.
+            let root_mod_file = src_path
+                .strip_prefix(source_root)
+                .ok()
+                .and_then(|relative| relative.components().next())
+                .is_some_and(|first| first.as_os_str() == "mods")
+                && src_path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"));
+            if !root_mod_file || fs::hard_link(&src_path, &dst_path).is_err() {
                 fs::copy(&src_path, &dst_path)?;
             }
         }
@@ -460,12 +495,21 @@ fn validate_instance_display_name(name: &str) -> MqResult<&str> {
 /// Clears read-only attributes across files in a directory tree before removal so Windows
 /// `remove_dir_all` does not fail with `ERROR_ACCESS_DENIED` on read-only mod/world files.
 fn clear_readonly_recursive(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             if meta.file_type().is_dir() {
                 clear_readonly_recursive(&path);
             }

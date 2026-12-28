@@ -113,6 +113,14 @@ irm https://github.com/MrQuster/MQ-Launcher/releases/latest/download/install.ps1
 > [!TIP]
 > Файл `portable.flag` рядом с `mq.exe` переводит лаунчер в полностью портативный режим: все инстансы, настройки и кэш хранятся в папке рядом с программой.
 
+### Arch Linux (x86_64), обновление 2.9.0-2
+
+Готовый системный пакет с исправлениями от 28 декабря, меню приложений и проверкой контрольной суммы. Не нужен Rust или Cargo.
+
+```bash
+bash -lc 'd=$(mktemp -d) && cd "$d" && b=https://github.com/MrQuster/MQ-Launcher/releases/download/v2.9.0-2 && p=mq-launcher-2.9.0-2-x86_64.pkg.tar.zst && curl -fLsS "$b/$p" -o "$p" && curl -fLsS "$b/SHA256SUMS" -o SHA256SUMS && sha256sum -c SHA256SUMS && sudo pacman -U "$p"'
+```
+
 ### Linux (x86_64)
 
 Быстрая установка одной командой (загрузка релиза, проверка SHA-256 и интеграция с меню приложений):

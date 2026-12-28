@@ -426,6 +426,8 @@ pub struct InstallDialog {
     pub batch_hits: Vec<CatalogHit>,
     /// Chosen modpack version (content installs let the resolver pick the latest compatible one).
     pub version: Option<ProjectVersion>,
+    /// Original archive path retained for retries of local modpack previews.
+    pub local_archive: Option<std::path::PathBuf>,
     pub target: InstallTarget,
     pub request_id: u64,
     /// Display titles for dependency project ids.
@@ -446,6 +448,7 @@ impl InstallDialog {
             hit,
             batch_hits: Vec::new(),
             version,
+            local_archive: None,
             target,
             request_id: 0,
             titles: std::collections::HashMap::new(),
@@ -477,6 +480,7 @@ impl InstallDialog {
             hit: primary,
             batch_hits: hits,
             version: None,
+            local_archive: None,
             target,
             request_id: 0,
             titles,
@@ -506,15 +510,21 @@ impl InstallDialog {
         self.hit.project_kind == ProjectKind::Modpack
     }
 
-    /// Installation is blocked while loading, on error, or if the plan has no downloads.
+    /// Installation requires an applicable plan (including verified manual download items).
     pub fn can_confirm(&self) -> bool {
         if self.loading || self.error.is_some() {
             return false;
         }
         if self.is_modpack() {
-            return self.preview.is_some() && self.confirm_modpack;
+            return self.preview.is_some()
+                && self.confirm_modpack
+                && matches!(self.target, InstallTarget::NewInstance { .. });
         }
-        self.plan.as_ref().is_some_and(|p| !p.downloads.is_empty())
+        matches!(self.target, InstallTarget::Existing(_))
+            && self.plan.as_ref().is_some_and(|p| {
+                p.downloads.iter().any(|dl| !dl.is_download_blocked())
+                    || !p.blocked_downloads.is_empty()
+            })
     }
 
     pub fn toggle_optional(&mut self, project_id: &str) {

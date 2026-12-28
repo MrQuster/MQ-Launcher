@@ -51,7 +51,9 @@ pub struct SidebarCollapseState {
 /// Resolves whether the sidebar should be compact given window width and manual override.
 #[inline]
 pub fn resolve_compact_mode(window_width: f32, manual_compact: Option<bool>) -> bool {
-    manual_compact.unwrap_or(window_width < AUTO_COLLAPSE_WINDOW_WIDTH)
+    // A manually expanded rail must not consume the central content at very
+    // small logical widths (e.g. high DPI or a narrow Hyprland tile).
+    window_width < 700.0 || manual_compact.unwrap_or(window_width < AUTO_COLLAPSE_WINDOW_WIDTH)
 }
 
 /// Returns whether the sidebar is currently in compact mode for `ctx`.
@@ -637,8 +639,9 @@ fn render_nav_row(
         }
     }
 
-    let activated_by_enter =
-        has_focus && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+    let activated_by_enter = has_focus
+        && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+        && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
 
     let label = tab.label_for(lang_code);
     let compact_tooltip = format!("{} ({})", label, tab.shortcut_label());
@@ -674,9 +677,21 @@ fn render_nav_row(
 }
 
 fn handle_keyboard_navigation(ui: &mut Ui) -> Option<NavTab> {
+    // Protect an open modal and text fields from global tab shortcuts. The
+    // sidebar still works normally if one of its own navigation rows has focus.
+    if !ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) {
+        return None;
+    }
+    let nav_has_focus = ui.memory(|m| {
+        m.focused()
+            .is_some_and(|id| NavTab::ALL.iter().any(|tab| nav_item_id(*tab) == id))
+    });
+    if ui.ctx().wants_keyboard_input() && !nav_has_focus {
+        return None;
+    }
     // Ctrl+1..6 (or Cmd+1..6) direct tab switching
     let shortcut_tab = ui.input(|i| {
-        if !(i.modifiers.ctrl || i.modifiers.command) {
+        if !(i.modifiers.ctrl || i.modifiers.command) || i.modifiers.alt || i.modifiers.shift {
             return None;
         }
         let keys = [
@@ -1114,6 +1129,53 @@ pub fn render_sidebar_with_state(
         );
     }
 
+    let compact = ui.available_width() < 120.0;
+    let short_height = if compact { 460.0 } else { 540.0 };
+    if ui.available_height() < short_height {
+        // Scroll the entire navigation rail, not only the bottom section.
+        // At high DPI the top group can otherwise consume all height and
+        // leave Accounts/Settings permanently clipped.
+        egui::ScrollArea::vertical()
+            .id_salt("mq_sidebar_full_overflow")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                render_sidebar_contents(
+                    ui,
+                    active_tab,
+                    accounts,
+                    active_account_id,
+                    lang_code,
+                    tokens,
+                    state,
+                    true,
+                )
+            })
+            .inner
+    } else {
+        render_sidebar_contents(
+            ui,
+            active_tab,
+            accounts,
+            active_account_id,
+            lang_code,
+            tokens,
+            state,
+            false,
+        )
+    }
+}
+
+fn render_sidebar_contents(
+    ui: &mut Ui,
+    active_tab: NavTab,
+    accounts: &[AccountProfile],
+    active_account_id: Option<&str>,
+    lang_code: &str,
+    tokens: &Tokens,
+    state: SidebarState,
+    flowing: bool,
+) -> Option<SidebarAction> {
+    let style = crate::theme_styles::ThemeStyleParams::active(ui.ctx());
     let mut action = handle_keyboard_navigation(ui).map(SidebarAction::SelectTab);
     let is_compact = ui.available_width() < 120.0;
 
@@ -1157,7 +1219,7 @@ pub fn render_sidebar_with_state(
 
     // 3. Bottom-pinned «Система» group + Account block (fall back to top-down when height is tight)
     let needed_bottom_h = if is_compact { 155.0 } else { 195.0 };
-    if ui.available_height() >= needed_bottom_h {
+    if !flowing && ui.available_height() >= needed_bottom_h {
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if let Some(card_action) = render_bottom_account_profile(
                 ui,
@@ -1208,53 +1270,58 @@ pub fn render_sidebar_with_state(
             paint_horizontal_divider(ui, tokens.border);
         });
     } else {
-        egui::ScrollArea::vertical()
-            .id_salt("mq_sidebar_overflow_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let mut render_bottom = |ui: &mut Ui| {
+            ui.add_space(6.0);
+            paint_horizontal_divider(ui, tokens.border);
+            render_group_heading(
+                ui,
+                NavGroup::System.label_for(lang_code),
+                is_compact,
+                tokens,
+            );
+            if is_compact {
                 ui.add_space(6.0);
-                paint_horizontal_divider(ui, tokens.border);
-                render_group_heading(
+            }
+            for &tab in NavGroup::System.tabs() {
+                let (clicked, row_rect) = render_nav_row(
                     ui,
-                    NavGroup::System.label_for(lang_code),
+                    tab,
+                    tab == active_tab,
                     is_compact,
-                    tokens,
-                );
-                if is_compact {
-                    ui.add_space(6.0);
-                }
-                for &tab in NavGroup::System.tabs() {
-                    let (clicked, row_rect) = render_nav_row(
-                        ui,
-                        tab,
-                        tab == active_tab,
-                        is_compact,
-                        None,
-                        lang_code,
-                        tokens,
-                    );
-                    if tab == active_tab {
-                        active_row_rect = Some(row_rect);
-                    }
-                    if clicked {
-                        action = Some(SidebarAction::SelectTab(tab));
-                    }
-                }
-                ui.add_space(6.0);
-                paint_horizontal_divider(ui, tokens.border);
-                ui.add_space(6.0);
-                if let Some(card_action) = render_bottom_account_profile(
-                    ui,
-                    accounts,
-                    active_account_id,
-                    is_compact,
-                    state.update_available,
+                    None,
                     lang_code,
                     tokens,
-                ) {
-                    action = Some(card_action);
+                );
+                if tab == active_tab {
+                    active_row_rect = Some(row_rect);
                 }
-            });
+                if clicked {
+                    action = Some(SidebarAction::SelectTab(tab));
+                }
+            }
+            ui.add_space(6.0);
+            paint_horizontal_divider(ui, tokens.border);
+            ui.add_space(6.0);
+            if let Some(card_action) = render_bottom_account_profile(
+                ui,
+                accounts,
+                active_account_id,
+                is_compact,
+                state.update_available,
+                lang_code,
+                tokens,
+            ) {
+                action = Some(card_action);
+            }
+        };
+        if flowing {
+            render_bottom(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("mq_sidebar_overflow_scroll")
+                .auto_shrink([false, false])
+                .show(ui, render_bottom);
+        }
     }
 
     if let Some(target_rect) = active_row_rect {
@@ -1415,6 +1482,57 @@ mod tests {
         ctx.begin_pass(narrow_input);
         assert!(!is_sidebar_compact(&ctx));
         let _ = ctx.end_pass();
+    }
+
+    #[test]
+    fn modal_focus_blocks_global_navigation_shortcuts() {
+        let ctx = Context::default();
+        let tokens = Tokens::matte_dark();
+        let input_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 320.0));
+        let modal_id = Id::new("test_modal_focus");
+        // Set the foreground modal layer in a complete previous frame.
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(input_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::Area::new(modal_id)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.label("Modal");
+                    });
+                ctx.memory_mut(|m| {
+                    m.set_modal_layer(egui::LayerId::new(egui::Order::Foreground, modal_id))
+                });
+            },
+        );
+        let input = RawInput {
+            screen_rect: Some(input_rect),
+            modifiers: Modifiers::CTRL,
+            events: vec![Event::Key {
+                key: Key::Num2,
+                physical_key: Some(Key::Num2),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let mut action = None;
+        let _ = ctx.run(input, |ctx| {
+            SidePanel::left("compact_test")
+                .exact_width(COMPACT_SIDEBAR_WIDTH)
+                .show(ctx, |ui| {
+                    action = render_sidebar(ui, NavTab::Instances, &[], None, "ru", &tokens);
+                });
+            // Keep the modal open in this frame.
+            ctx.memory_mut(|m| {
+                m.set_modal_layer(egui::LayerId::new(egui::Order::Foreground, modal_id))
+            });
+        });
+        assert_eq!(action, None);
+        assert!(resolve_compact_mode(640.0, Some(false)));
     }
 
     #[test]

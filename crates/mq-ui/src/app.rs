@@ -299,6 +299,7 @@ fn spawn_monitored_task<F>(
     paths: mq_core::MqPaths,
     instance_id: mq_core::InstanceId,
     resp_tx: flume::Sender<UiWorkerResponse>,
+    maintenance_epoch: Option<u64>,
     fut: F,
 ) where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -329,9 +330,24 @@ fn spawn_monitored_task<F>(
             );
 
             let error_text = format!("Установка прервана из-за внутренней ошибки: {panic_msg}");
-            let _ = resp_tx.send(UiWorkerResponse::InstanceError {
+            let response = if let Some(epoch) = maintenance_epoch {
+                UiWorkerResponse::InstanceMaintenanceError {
+                    instance_id: inst_id.clone(),
+                    epoch,
+                    error: error_text,
+                }
+            } else {
+                UiWorkerResponse::InstanceError {
+                    instance_id: inst_id.clone(),
+                    error: error_text,
+                }
+            };
+            let _ = resp_tx.send(response);
+        }
+        if let Some(epoch) = maintenance_epoch {
+            let _ = resp_tx.send(UiWorkerResponse::InstanceMaintenanceFinished {
                 instance_id: inst_id,
-                error: error_text,
+                epoch,
             });
         }
     });
@@ -479,6 +495,22 @@ impl MqApp {
         let auto_backup_worlds = self.state.config.auto_backup_worlds;
         let max_world_backups = self.state.config.max_world_backups;
 
+        // Command handlers (including mini overlay and IPC) can bypass button
+        // guards. A stale or dry-run request must not clear another worker's
+        // install state or overwrite a running game's cancellation flag.
+        if self.state.has_pending_launch()
+            || self.state.installing_instance.is_some()
+            || self.state.maintenance_worker.is_some()
+            || self.state.running_instances.contains_key(&instance_id)
+        {
+            self.state.refresh_launching_state();
+            self.state.status_message = Some((
+                "Дождитесь завершения текущего запуска или установки.".into(),
+                true,
+            ));
+            return;
+        }
+
         let Some(inst) = self
             .state
             .instances
@@ -486,8 +518,7 @@ impl MqApp {
             .find(|i| i.id == instance_id)
             .cloned()
         else {
-            self.state.is_launching = false;
-            self.state.installing_instance = None;
+            self.state.refresh_launching_state();
             self.state.status_message = Some((
                 format!("Инстанс '{}' не найден", instance_id.as_str()),
                 true,
@@ -495,22 +526,13 @@ impl MqApp {
             return;
         };
 
-        if !dry_run
-            && (self.state.running_instances.contains_key(&instance_id)
-                || self.state.launch_cancel_flags.contains_key(&instance_id))
-        {
-            self.state.is_launching = false;
-            return;
-        }
-
         let cancel_launch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Dry runs also have a terminal response and must release this guard.
+        self.state
+            .launch_cancel_flags
+            .insert(instance_id.clone(), cancel_launch.clone());
+        self.state.refresh_launching_state();
         if !dry_run {
-            self.state
-                .launch_cancel_flags
-                .insert(instance_id.clone(), cancel_launch.clone());
-            self.state
-                .game_session_starts
-                .insert(instance_id.clone(), std::time::Instant::now());
             if self.state.config.mini_overlay_on_launch {
                 self.state.mini_overlay_active = true;
             }
@@ -535,6 +557,7 @@ impl MqApp {
             paths.clone(),
             instance_id.clone(),
             resp_tx.clone(),
+            None,
             async move {
                 use std::sync::atomic::Ordering;
 
@@ -549,9 +572,10 @@ impl MqApp {
                 let is_installed = resolved_path.exists() && client_jar_path.exists();
 
                 if !is_installed {
-                    let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted(
-                        instance_id.clone(),
-                    ));
+                    let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted {
+                        instance_id: instance_id.clone(),
+                        epoch: guard.epoch(),
+                    });
                     let req = mq_install::InstallRequest {
                         mc_version: inst.mc_version.clone(),
                         loader: inst.loader,
@@ -576,9 +600,10 @@ impl MqApp {
                                 phase: "install_game".to_string(),
                                 elapsed_ms: summary.elapsed_ms,
                             });
-                            let _ = resp_tx.send(UiWorkerResponse::InstanceInstallCompleted(
-                                instance_id.clone(),
-                            ));
+                            let _ = resp_tx.send(UiWorkerResponse::InstanceInstallCompleted {
+                                instance_id: instance_id.clone(),
+                                epoch: guard.epoch(),
+                            });
                         }
                         Err(e) => {
                             if cancel_launch.load(Ordering::SeqCst) {
@@ -855,8 +880,6 @@ impl MqApp {
                         return;
                     }
 
-                    let _ = resp_tx.send(UiWorkerResponse::GameStarted(instance_id.clone()));
-
                     // Ensure valid assets/indexes/<id>.json and lang assets before game starts
                     let _ = mq_launch::ensure_prelaunch_assets(
                         &launch_ctx.paths,
@@ -889,11 +912,29 @@ impl MqApp {
                     let pid_resp_tx = resp_tx.clone();
                     let pid_inst = instance_id.clone();
                     let pid_cancel = cancel_launch.clone();
-                    tokio::spawn(async move {
+                    let pid_notifier = tokio::spawn(async move {
                         if let Ok(pid) = pid_rx.await {
                             if pid_cancel.load(Ordering::SeqCst) {
-                                let _ = mq_launch::kill_process_tree(pid);
+                                let result = tokio::task::spawn_blocking(move || {
+                                    mq_launch::kill_process_tree(pid)
+                                })
+                                .await;
+                                let error = match result {
+                                    Ok(Ok(())) => None,
+                                    Ok(Err(error)) => Some(error.to_string()),
+                                    Err(error) => Some(error.to_string()),
+                                };
+                                if let Some(error) = error {
+                                    let _ = pid_resp_tx.send(UiWorkerResponse::StopGameFailed {
+                                        instance_id: pid_inst,
+                                        pid,
+                                        attempt: Some(pid_cancel),
+                                        error,
+                                    });
+                                }
                             } else {
+                                let _ = pid_resp_tx
+                                    .send(UiWorkerResponse::GameStarted(pid_inst.clone()));
                                 let _ = pid_resp_tx.send(UiWorkerResponse::GamePid {
                                     instance_id: pid_inst,
                                     pid,
@@ -921,6 +962,10 @@ impl MqApp {
                         }
                     };
 
+                    // The PID notification must precede the terminal event even
+                    // when a JVM exits immediately; otherwise a late PID can
+                    // resurrect a game that has already ended.
+                    let _ = pid_notifier.await;
                     let _ = resp_tx.send(UiWorkerResponse::GameExited {
                         instance_id,
                         exit_code,
@@ -928,6 +973,48 @@ impl MqApp {
                 }
             },
         );
+    }
+
+    /// Reserve standalone maintenance synchronously before spawning any worker.
+    /// All callers (buttons, recovery, IPC) pass through this one guard.
+    fn begin_instance_maintenance(
+        &mut self,
+        instance_id: &mq_core::InstanceId,
+        operation: &str,
+    ) -> bool {
+        if self.state.has_pending_launch()
+            || self.state.installing_instance.is_some()
+            || self.state.maintenance_worker.is_some()
+            || self.state.running_instances.contains_key(instance_id)
+        {
+            self.state.status_message = Some((
+                "Дождитесь завершения текущего запуска, игры или установки.".into(),
+                true,
+            ));
+            return false;
+        }
+        if !self
+            .state
+            .instances
+            .iter()
+            .any(|instance| &instance.id == instance_id)
+        {
+            self.state.status_message = Some((
+                format!("Инстанс '{}' не найден", instance_id.as_str()),
+                true,
+            ));
+            return false;
+        }
+        self.state.installing_instance = Some(instance_id.clone());
+        self.state.maintenance_worker =
+            Some((instance_id.clone(), self.state.cancel_epoch.epoch()));
+        self.state.installing_operation = Some(operation.to_string());
+        self.state.install_error = None;
+        self.state.detailed_install_error = None;
+        self.state.current_install_stage = crate::install_types::InstallStage::Manifest;
+        self.state.install_retries_count = 0;
+        self.state.install_eta_secs = None;
+        true
     }
 
     fn handle_worker_commands(&mut self) {
@@ -1228,14 +1315,22 @@ impl MqApp {
                     });
                 }
                 UiWorkerCommand::VerifyInstance { instance_id } => {
-                    self.state.installing_operation = Some("Проверка файлов".to_string());
-                    self.spawn_verify_instance(instance_id);
+                    if self.begin_instance_maintenance(&instance_id, "Проверка файлов")
+                    {
+                        self.spawn_verify_instance(instance_id);
+                    }
                 }
                 UiWorkerCommand::VerifyAndRepairInstance { instance_id } => {
-                    self.state.installing_operation = Some("Проверка и починка".to_string());
-                    self.spawn_verify_instance(instance_id);
+                    if self.begin_instance_maintenance(&instance_id, "Проверка и починка")
+                    {
+                        self.spawn_verify_instance(instance_id);
+                    }
                 }
                 UiWorkerCommand::ReinstallInstance { instance_id } => {
+                    if !self.begin_instance_maintenance(&instance_id, "Переустановка инстанса")
+                    {
+                        continue;
+                    }
                     let inst_dir = self.state.paths.instance_dir(instance_id.as_str());
                     let paths = self.state.paths.clone();
                     let bus = self.state.event_bus.clone();
@@ -1254,30 +1349,21 @@ impl MqApp {
                     {
                         self.state.installing_operation =
                             Some("Переустановка инстанса".to_string());
-                        let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted(
-                            instance_id.clone(),
-                        ));
+                        let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted {
+                            instance_id: instance_id.clone(),
+                            epoch: guard.epoch(),
+                        });
 
                         spawn_monitored_task(
                             "reinstall_instance",
                             paths.clone(),
                             instance_id.clone(),
                             resp_tx.clone(),
+                            Some(guard.epoch()),
                             async move {
-                                // Safely remove game binaries and temporary directories off the UI thread
-                                // while preserving saves/, options.txt, resourcepacks/, shaderpacks/, servers.dat.
-                                let clean_dir = inst_dir.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = std::fs::remove_file(clean_dir.join("client.jar"));
-                                    let _ = std::fs::remove_file(
-                                        clean_dir.join("resolved_version.json"),
-                                    );
-                                    let _ =
-                                        std::fs::remove_file(clean_dir.join("install_state.json"));
-                                    let _ = std::fs::remove_dir_all(clean_dir.join("natives"));
-                                    let _ = std::fs::remove_dir_all(clean_dir.join(".installing"));
-                                })
-                                .await;
+                                // The transactional installer stages binaries and cleans stale
+                                // temporary files under its own lock. Keep the previous game
+                                // intact until validated replacements are ready.
 
                                 let req = mq_install::InstallRequest {
                                     mc_version: inst.mc_version.clone(),
@@ -1304,7 +1390,10 @@ impl MqApp {
                                             elapsed_ms: summary.elapsed_ms,
                                         });
                                         let _ = resp_tx.send(
-                                            UiWorkerResponse::InstanceInstallCompleted(instance_id),
+                                            UiWorkerResponse::InstanceInstallCompleted {
+                                                instance_id,
+                                                epoch: guard.epoch(),
+                                            },
                                         );
                                     }
                                     Err(e) => {
@@ -1317,10 +1406,13 @@ impl MqApp {
                                             context: format!("Переустановка {}", inst.name),
                                             message: e.to_string(),
                                         });
-                                        let _ = resp_tx.send(UiWorkerResponse::InstanceError {
-                                            instance_id,
-                                            error: err_msg,
-                                        });
+                                        let _ = resp_tx.send(
+                                            UiWorkerResponse::InstanceMaintenanceError {
+                                                epoch: guard.epoch(),
+                                                instance_id,
+                                                error: err_msg,
+                                            },
+                                        );
                                     }
                                 }
                             },
@@ -1328,7 +1420,7 @@ impl MqApp {
                     } else {
                         self.state.installing_instance = None;
                         self.state.installing_operation = None;
-                        self.state.is_launching = false;
+                        self.state.refresh_launching_state();
                         self.state.status_message = Some((
                             format!("Инстанс '{}' не найден", instance_id.as_str()),
                             true,
@@ -1336,33 +1428,32 @@ impl MqApp {
                     }
                 }
                 UiWorkerCommand::StopGame { instance_id } => {
+                    if !self.state.launch_cancel_flags.contains_key(&instance_id)
+                        && !self.state.running_instances.contains_key(&instance_id)
+                    {
+                        self.state.status_message = Some(("Игра не запущена.".into(), false));
+                        continue;
+                    }
                     self.state.stopped_by_user.insert(instance_id.clone());
                     if let Some(flag) = self.state.launch_cancel_flags.get(&instance_id) {
                         flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     if let Some(Some(pid)) = self.state.running_instances.get(&instance_id).copied()
                     {
-                        tokio::spawn(async move {
-                            let _ = mq_launch::kill_process_tree(pid);
-                        });
+                        let attempt = self.state.launch_cancel_flags.get(&instance_id).cloned();
+                        crate::state::request_game_stop(
+                            pid,
+                            instance_id,
+                            attempt,
+                            self.state.resp_sender.clone(),
+                        );
                         self.state.status_message = Some(("Остановка игры...".to_string(), false));
                     } else {
-                        let had_prelaunch =
-                            self.state.launch_cancel_flags.contains_key(&instance_id);
-                        let had_pending =
-                            self.state.running_instances.remove(&instance_id).is_some();
-                        if had_prelaunch || had_pending {
-                            self.state.is_launching = false;
-                            self.state.game_running = !self.state.running_instances.is_empty();
-                            self.state.running_instance =
-                                self.state.running_instances.keys().next().cloned();
-                            self.state.pending_game_exited.push((instance_id, 0));
-                            self.state.status_message =
-                                Some(("Отмена запуска игры...".to_string(), false));
-                        } else {
-                            self.state.status_message =
-                                Some(("Остановка игры...".to_string(), false));
-                        }
+                        // The worker may be between GameStarted and GamePid.
+                        // Keep its guard and let LaunchAborted/GameExited own cleanup.
+                        self.state.refresh_launching_state();
+                        self.state.status_message =
+                            Some(("Отмена запуска игры...".to_string(), false));
                     }
                 }
                 UiWorkerCommand::CancelDownload => {
@@ -1392,7 +1483,7 @@ impl MqApp {
                             DownloadHistoryStatus::Cancelled,
                             Some(inst_id),
                         );
-                        self.state.is_launching = false;
+                        self.state.refresh_launching_state();
                     }
                     self.state.active_phase = None;
                     self.state.phase_progress = None;
@@ -1401,6 +1492,10 @@ impl MqApp {
                         Some(("Загрузка отменена пользователем".to_string(), false));
                 }
                 UiWorkerCommand::InstallInstance { instance_id } => {
+                    if !self.begin_instance_maintenance(&instance_id, "Установка инстанса")
+                    {
+                        continue;
+                    }
                     let inst_dir = self.state.paths.instance_dir(instance_id.as_str());
                     let paths = self.state.paths.clone();
                     let bus = self.state.event_bus.clone();
@@ -1418,14 +1513,16 @@ impl MqApp {
                         .cloned()
                     {
                         self.state.installing_operation = Some("Установка инстанса".to_string());
-                        let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted(
-                            instance_id.clone(),
-                        ));
+                        let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted {
+                            instance_id: instance_id.clone(),
+                            epoch: guard.epoch(),
+                        });
                         spawn_monitored_task(
                             "install_instance",
                             paths.clone(),
                             instance_id.clone(),
                             resp_tx.clone(),
+                            Some(guard.epoch()),
                             async move {
                                 let req = mq_install::InstallRequest {
                                     mc_version: inst.mc_version.clone(),
@@ -1452,7 +1549,10 @@ impl MqApp {
                                             elapsed_ms: summary.elapsed_ms,
                                         });
                                         let _ = resp_tx.send(
-                                            UiWorkerResponse::InstanceInstallCompleted(instance_id),
+                                            UiWorkerResponse::InstanceInstallCompleted {
+                                                instance_id,
+                                                epoch: guard.epoch(),
+                                            },
                                         );
                                     }
                                     Err(e) => {
@@ -1465,10 +1565,13 @@ impl MqApp {
                                             context: format!("Установка {}", inst.name),
                                             message: e.to_string(),
                                         });
-                                        let _ = resp_tx.send(UiWorkerResponse::InstanceError {
-                                            instance_id,
-                                            error: err_msg,
-                                        });
+                                        let _ = resp_tx.send(
+                                            UiWorkerResponse::InstanceMaintenanceError {
+                                                epoch: guard.epoch(),
+                                                instance_id,
+                                                error: err_msg,
+                                            },
+                                        );
                                     }
                                 }
                             },
@@ -1476,7 +1579,7 @@ impl MqApp {
                     } else {
                         self.state.installing_instance = None;
                         self.state.installing_operation = None;
-                        self.state.is_launching = false;
+                        self.state.refresh_launching_state();
                         self.state.status_message = Some((
                             format!("Инстанс '{}' не найден", instance_id.as_str()),
                             true,
@@ -1493,7 +1596,6 @@ impl MqApp {
                     instance_id,
                     quick_play,
                 } => {
-                    self.state.is_launching = true;
                     self.launch_instance_core(instance_id, false, Some(quick_play));
                 }
                 UiWorkerCommand::AutoInstallMissingDeps {
@@ -1802,20 +1904,35 @@ impl MqApp {
                         let _ = resp_tx.send(UiWorkerResponse::JobFinished { job_id, result });
                     });
                 }
-                UiWorkerCommand::PollManual { dropped } => {
-                    if let Some(watcher) = self.state.manual_watcher.clone() {
+                UiWorkerCommand::PollManual {
+                    generation,
+                    dropped,
+                } => {
+                    if generation != self.state.manual_generation {
+                        // The user dropped these files for a previous watcher.
+                        // Leave them untouched rather than moving them to another instance.
+                        continue;
+                    }
+                    if self.state.manual_poll_in_flight {
+                        // Preserve dragged files while an existing poll is active,
+                        // but do not create concurrent watchers or stale progress.
+                        self.state.manual_queued_drops.extend(dropped);
+                        self.state.manual_queued_drops.truncate(64);
+                    } else if let Some(watcher) = self.state.manual_watcher.clone() {
+                        self.state.manual_poll_in_flight = true;
+                        let generation = self.state.manual_generation;
                         let resp_tx = self.state.resp_sender.clone();
                         tokio::spawn(async move {
-                            let joined = tokio::task::spawn_blocking(move || {
+                            let result = tokio::task::spawn_blocking(move || {
                                 crate::catalog_ops::poll_watcher(&watcher, &dropped)
                             })
-                            .await;
-                            if let Ok((pending, newly_done)) = joined {
-                                let _ = resp_tx.send(UiWorkerResponse::ManualProgress {
-                                    pending,
-                                    newly_done,
-                                });
-                            }
+                            .await
+                            .map_err(|_| {
+                                "Не удалось проверить ручные загрузки. Повторите попытку."
+                                    .to_string()
+                            });
+                            let _ = resp_tx
+                                .send(UiWorkerResponse::ManualProgress { generation, result });
                         });
                     }
                 }
@@ -2161,15 +2278,17 @@ impl MqApp {
             .find(|i| i.id == instance_id)
             .cloned();
 
-        let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted(
-            instance_id.clone(),
-        ));
+        let _ = resp_tx.send(UiWorkerResponse::InstanceInstallStarted {
+            instance_id: instance_id.clone(),
+            epoch: guard.epoch(),
+        });
 
         spawn_monitored_task(
             "verify_instance",
             paths.clone(),
             instance_id.clone(),
             resp_tx.clone(),
+            Some(guard.epoch()),
             async move {
                 bus.publish(mq_core::Event::PhaseStarted {
                     phase: "verify".to_string(),
@@ -2208,12 +2327,16 @@ impl MqApp {
                                                 elapsed_ms: report.elapsed_ms,
                                             });
                                             let _ = resp_tx.send(
-                                                UiWorkerResponse::InstanceInstallCompleted(
-                                                    instance_id.clone(),
-                                                ),
+                                                UiWorkerResponse::InstanceInstallCompleted {
+                                                    instance_id: instance_id.clone(),
+                                                    epoch: guard.epoch(),
+                                                },
                                             );
                                             verified_ok = true;
                                         } else {
+                                            if guard.is_cancelled() {
+                                                return;
+                                            }
                                             for corrupt in &report.corrupted_files {
                                                 let _ = std::fs::remove_file(corrupt);
                                             }
@@ -2264,9 +2387,10 @@ impl MqApp {
                                     phase: "verify_and_repair".to_string(),
                                     elapsed_ms: summary.elapsed_ms,
                                 });
-                                let _ = resp_tx.send(UiWorkerResponse::InstanceInstallCompleted(
-                                    instance_id.clone(),
-                                ));
+                                let _ = resp_tx.send(UiWorkerResponse::InstanceInstallCompleted {
+                                    instance_id: instance_id.clone(),
+                                    epoch: guard.epoch(),
+                                });
                             }
                             Err(e) => {
                                 if guard.is_cancelled() {
@@ -2277,15 +2401,18 @@ impl MqApp {
                                     context: format!("Починка {}", inst.name),
                                     message: e.to_string(),
                                 });
-                                let _ = resp_tx.send(UiWorkerResponse::InstanceError {
+                                let _ = resp_tx.send(UiWorkerResponse::InstanceMaintenanceError {
+                                    epoch: guard.epoch(),
                                     instance_id,
                                     error: err_msg,
                                 });
                             }
                         }
                     } else {
-                        let _ =
-                            resp_tx.send(UiWorkerResponse::InstanceInstallCompleted(instance_id));
+                        let _ = resp_tx.send(UiWorkerResponse::InstanceInstallCompleted {
+                            instance_id,
+                            epoch: guard.epoch(),
+                        });
                     }
                 }
             },
@@ -2586,13 +2713,6 @@ impl MqApp {
 
                     if let Some(inst_id) = inst_id_opt {
                         self.state.selected_instance_id = Some(inst_id.clone());
-                        self.state.installing_instance = Some(inst_id.clone());
-                        self.state.install_error = None;
-                        self.state.detailed_install_error = None;
-                        self.state.current_install_stage =
-                            crate::install_types::InstallStage::Manifest;
-                        self.state.install_retries_count = 0;
-                        self.state.install_eta_secs = None;
                         self.state.status_message = Some((
                             format!(
                                 "Инстанс '{}' выбран. Запущена автоматическая установка...",
@@ -2771,7 +2891,6 @@ impl MqApp {
 
         if action_continue {
             if let Ok(inst_id) = mq_core::InstanceId::new(&inst_id_str) {
-                self.state.installing_instance = Some(inst_id.clone());
                 let _ = self
                     .state
                     .cmd_sender
@@ -2783,13 +2902,6 @@ impl MqApp {
 
         if action_clean_reinstall {
             if let Ok(inst_id) = mq_core::InstanceId::new(&inst_id_str) {
-                self.state.installing_instance = Some(inst_id.clone());
-                let inst_dir = self.state.paths.instance_dir(inst_id.as_str());
-                let _ = std::fs::remove_dir_all(inst_dir.join(".installing"));
-                let _ = std::fs::remove_dir_all(inst_dir.join("natives"));
-                let _ = std::fs::remove_file(inst_dir.join("client.jar"));
-                let _ = std::fs::remove_file(inst_dir.join("resolved_version.json"));
-                let _ = std::fs::remove_file(inst_dir.join("install_state.json"));
                 let _ = self
                     .state
                     .cmd_sender
@@ -3096,8 +3208,23 @@ impl MqApp {
             match act {
                 SidebarAction::SelectTab(t) => self.current_tab = t,
                 SidebarAction::SwitchAccount(id) => {
-                    let _ = self.state.accounts.select_account(&id);
-                    let _ = self.state.accounts.save(&self.state.paths);
+                    // Commit the selected account only after the existing
+                    // atomic store has persisted it; never silently leave the
+                    // UI and saved launch account out of sync on I/O failure.
+                    let result = self
+                        .state
+                        .commit_account_change(|staged| staged.select_account(&id).map(|_| ()));
+                    match result {
+                        Ok(()) => {}
+                        Err(_) => {
+                            let message = if launcher_locale.starts_with("ru") {
+                                "Не удалось переключить аккаунт. Проверьте доступ к папке данных."
+                            } else {
+                                "Could not switch accounts. Check access to the launcher data directory."
+                            };
+                            self.state.status_message = Some((message.to_owned(), true));
+                        }
+                    }
                 }
                 SidebarAction::OpenAccountsTab => self.current_tab = NavTab::Accounts,
             }
@@ -3549,7 +3676,10 @@ mod tests {
         assert_eq!(app.state.instances[0].loader, ModLoaderKind::Vanilla);
         let created_id = app.state.instances[0].id.clone();
         assert_eq!(app.state.selected_instance_id, Some(created_id.clone()));
-        assert_eq!(app.state.installing_instance, Some(created_id.clone()));
+        assert!(
+            app.state.installing_instance.is_none(),
+            "a queued command cannot reserve maintenance until validated"
+        );
 
         match app.state.cmd_receiver.try_recv() {
             Ok(UiWorkerCommand::InstallInstance { instance_id }) => {
@@ -3640,6 +3770,7 @@ mod tests {
             paths.clone(),
             inst_id.clone(),
             resp_tx,
+            None,
             async move {
                 panic!("Умышленная ошибка внутри фоновой задачи");
             },
@@ -3724,6 +3855,79 @@ mod tests {
         assert!(authlib.is_file(), "authlib-injector.jar must be preserved");
         assert!(cas_blob.is_file(), "CAS blobs must be preserved");
         assert!(inst_file.is_file(), "Instance files must be preserved");
+    }
+
+    #[test]
+    fn stale_launch_target_cannot_clear_active_install() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = mq_core::MqPaths::with_root(tmp.path().to_path_buf());
+        let pool = std::sync::Arc::new(mq_sched::ComputePool::new(1));
+        let mut state = UiState::new(paths, mq_core::AppConfig::default(), pool).unwrap();
+        let active = mq_core::InstanceId::new("active-install").unwrap();
+        let stale = mq_core::InstanceId::new("stale-instance").unwrap();
+        state.installing_instance = Some(active.clone());
+        state.installing_operation = Some("active".into());
+        let mut app = MqApp::from_state(state);
+        app.launch_instance_core(stale, false, None);
+        assert_eq!(app.state.installing_instance.as_ref(), Some(&active));
+        assert_eq!(app.state.installing_operation.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn dry_run_of_running_instance_preserves_its_cancel_flag() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = mq_core::MqPaths::with_root(tmp.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let pool = std::sync::Arc::new(mq_sched::ComputePool::new(1));
+        let mut state = UiState::new(paths, mq_core::AppConfig::default(), pool).unwrap();
+        let inst = state
+            .instance_mgr
+            .create_instance("Running", "1.21.4", ModLoaderKind::Vanilla, None)
+            .unwrap();
+        let id = inst.id.clone();
+        state.instances.push(inst);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.launch_cancel_flags.insert(id.clone(), flag.clone());
+        state.running_instances.insert(id.clone(), Some(4242));
+        let mut app = MqApp::from_state(state);
+        app.launch_instance_core(id.clone(), true, None);
+        assert!(std::sync::Arc::ptr_eq(
+            app.state.launch_cancel_flags.get(&id).unwrap(),
+            &flag
+        ));
+        assert!(!app.state.has_pending_launch());
+    }
+
+    #[test]
+    fn maintenance_reserves_before_spawn_and_rejects_other_or_running_instances() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = mq_core::MqPaths::with_root(tmp.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let pool = std::sync::Arc::new(mq_sched::ComputePool::new(1));
+        let mut state = UiState::new(paths, mq_core::AppConfig::default(), pool).unwrap();
+        let a = state
+            .instance_mgr
+            .create_instance("First", "1.21.4", ModLoaderKind::Vanilla, None)
+            .unwrap();
+        let b = state
+            .instance_mgr
+            .create_instance("Second", "1.21.4", ModLoaderKind::Vanilla, None)
+            .unwrap();
+        let a_id = a.id.clone();
+        let b_id = b.id.clone();
+        state.instances.extend([a, b]);
+        let mut app = MqApp::from_state(state);
+        assert!(app.begin_instance_maintenance(&a_id, "repair"));
+        assert!(!app.begin_instance_maintenance(&b_id, "reinstall"));
+        assert!(!app.begin_instance_maintenance(&a_id, "retry"));
+        assert_eq!(app.state.installing_instance.as_ref(), Some(&a_id));
+        assert_eq!(app.state.installing_operation.as_deref(), Some("repair"));
+        app.state.installing_instance = None;
+        assert!(!app.begin_instance_maintenance(&b_id, "retry while old worker joins"));
+        app.state.maintenance_worker = None;
+        app.state.running_instances.insert(b_id.clone(), Some(421));
+        assert!(!app.begin_instance_maintenance(&b_id, "reinstall"));
+        assert!(app.state.installing_instance.is_none());
     }
 
     #[test]

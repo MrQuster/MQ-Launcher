@@ -11,7 +11,7 @@ use mq_core::CpuSnapshot;
 use crate::i18n::tr;
 use crate::state::safe_clamp_f32;
 use crate::theme::{solid_hud_frame, Tokens, ACCENT_COBALT, RADIUS_TAG};
-use crate::widgets::{status_dot, version_badge};
+use crate::widgets::version_badge;
 
 /// Fixed height of the bottom status & telemetry HUD bar (`38px`).
 pub const BOTTOM_HUD_HEIGHT: f32 = 38.0;
@@ -180,7 +180,7 @@ fn render_per_core_bars_localized(ui: &mut Ui, snap: &CpuSnapshot, tokens: &Toke
     }
 }
 
-fn render_smooth_progress_bar(ui: &mut Ui, fraction: f32, tokens: &Tokens) {
+fn render_smooth_progress_bar(ui: &mut Ui, fraction: f32, tokens: &Tokens, width: f32) {
     let clamped = safe_clamp_f32(fraction, 0.0, 1.0);
     let smooth = crate::animation::animate_spring_f32(
         ui.ctx(),
@@ -189,7 +189,7 @@ fn render_smooth_progress_bar(ui: &mut Ui, fraction: f32, tokens: &Tokens) {
         crate::animation::SpringConfig::smooth(),
     )
     .clamp(0.0, 1.0);
-    let desired = Vec2::new(130.0, 14.0);
+    let desired = Vec2::new(safe_clamp_f32(width, 40.0, 130.0), 14.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
 
     if ui.is_rect_visible(rect) {
@@ -217,6 +217,33 @@ fn render_smooth_progress_bar(ui: &mut Ui, fraction: f32, tokens: &Tokens) {
 }
 
 /// Renders the bottom status bar and per-core CPU telemetry HUD inside `ui`.
+fn phase_label_width(available: f32) -> f32 {
+    // Leave room for the progress and right-hand telemetry even on a
+    // logically narrow high-DPI window. Long task names remain available via hover.
+    safe_clamp_f32(available * 0.32, 18.0, 260.0).min(available.max(1.0))
+}
+
+fn bounded_phase_label(ui: &mut Ui, color: Color32, label: &str, max_width: f32, tokens: &Tokens) {
+    let text = RichText::new(label).color(tokens.text).size(13.0);
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), tokens.text)
+        .size()
+        .x;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        if ui.is_rect_visible(dot) {
+            ui.painter()
+                .circle_filled(dot.center(), 4.5, color.gamma_multiply(0.28));
+            ui.painter().circle_filled(dot.center(), 3.0, color);
+        }
+        let width = (max_width - 15.0).max(1.0).min(text_width.max(1.0));
+        ui.add_sized([width, 17.0], egui::Label::new(text).truncate())
+            .on_hover_text(label);
+    });
+}
+
 pub fn render_bottom_hud(ui: &mut Ui, data: &BottomHudData) {
     let tokens = Tokens::active(ui.ctx());
     let style = crate::theme_styles::ThemeStyleParams::active(ui.ctx());
@@ -244,17 +271,24 @@ pub fn render_bottom_hud(ui: &mut Ui, data: &BottomHudData) {
             Some(phase) if !phase.is_empty() => (tokens.accent, phase),
             _ => (tokens.accent.gamma_multiply(0.75), tr("status_ready", lang)),
         };
-        status_dot(ui, dot_color, phase_text);
+        bounded_phase_label(
+            ui,
+            dot_color,
+            phase_text,
+            phase_label_width(avail_w),
+            &tokens,
+        );
 
         if let Some(frac) = data.progress_fraction {
-            if avail_w >= 500.0 {
-                render_smooth_progress_bar(ui, frac, &tokens);
+            if avail_w >= 420.0 && ui.available_width() >= 220.0 {
+                let progress_width = (ui.available_width() - 140.0).min(130.0);
+                render_smooth_progress_bar(ui, frac, &tokens, progress_width);
             }
         }
 
         let mono_font = FontId::new(12.0, FontFamily::Monospace);
 
-        if avail_w >= 940.0 {
+        if avail_w >= 940.0 && ui.available_width() >= 570.0 {
             ui.separator();
             let dag_label = if data.active_dag_tasks == 0 {
                 tr("hud_downloads_none", lang).to_string()
@@ -279,7 +313,7 @@ pub fn render_bottom_hud(ui: &mut Ui, data: &BottomHudData) {
                     .font(mono_font.clone())
                     .color(tokens.text_muted),
             );
-        } else if avail_w >= 760.0 {
+        } else if avail_w >= 760.0 && ui.available_width() >= 470.0 {
             ui.separator();
             let dag_label = if data.active_dag_tasks == 0 {
                 tr("hud_none_short", lang).to_string()
@@ -331,9 +365,32 @@ pub fn render_bottom_hud(ui: &mut Ui, data: &BottomHudData) {
                     tr("hud_mib", lang)
                 )
             };
-            ui.label(RichText::new(rss_label).font(mono_font).color(tokens.text));
-
-            render_per_core_bars_localized(ui, &data.cpu_snapshot, &tokens, lang);
+            let telemetry_width = ui.available_width().max(1.0);
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(rss_label.clone(), mono_font.clone(), tokens.text)
+                .size()
+                .x
+                .max(1.0);
+            ui.add_sized(
+                [label_width.min(telemetry_width), 17.0],
+                egui::Label::new(RichText::new(&rss_label).font(mono_font).color(tokens.text))
+                    .truncate(),
+            )
+            .on_hover_text(format!(
+                "{}: {:>3.0}% | {}: {:>5.1} {} | {} CPU",
+                tr("hud_cpu", lang),
+                data.cpu_snapshot.total_pct,
+                tr("hud_mem", lang),
+                data.cpu_snapshot.rss_mib,
+                tr("hud_mib", lang),
+                data.cpu_snapshot.per_core.len(),
+            ));
+            // The fixed-height HUD must not grow to many rows on workstations;
+            // the Performance view still contains the complete per-core chart.
+            if data.cpu_snapshot.per_core.len() <= 32 && ui.available_width() >= 120.0 {
+                render_per_core_bars_localized(ui, &data.cpu_snapshot, &tokens, lang);
+            }
         });
     });
 }
@@ -389,6 +446,14 @@ mod tests {
                 "strict zero-emoji policy violated in {name}"
             );
         }
+    }
+
+    #[test]
+    fn long_phase_reserves_telemetry_space() {
+        assert!(phase_label_width(360.0) < 120.0);
+        assert!(phase_label_width(900.0) <= 260.0);
+        assert_eq!(phase_label_width(1.0), 1.0);
+        assert!(phase_label_width(f32::NAN).is_finite());
     }
 
     #[test]

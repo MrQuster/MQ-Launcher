@@ -15,15 +15,27 @@ pub fn render_modal_container<R>(
     let modal_id = egui::Id::new(("mq_modal_container", title));
     let anim = crate::animation::animate_modal_presence(ctx, modal_id, true);
     let screen_rect = ctx.screen_rect();
-    let painter = ctx.layer_painter(LayerId::new(Order::Middle, modal_id.with("backdrop")));
-
+    let area_id = modal_id.with("window");
+    ctx.memory_mut(|memory| memory.set_modal_layer(LayerId::new(Order::Foreground, area_id)));
     let backdrop_a = (anim.backdrop_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    painter.rect_filled(screen_rect, 0.0, Color32::from_black_alpha(backdrop_a));
-
-    let modal_width = max_width.min(screen_rect.width() - 32.0).max(360.0);
+    egui::Area::new(modal_id.with("backdrop"))
+        .order(Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(backdrop_a));
+        });
+    let modal_width = max_width
+        .max(1.0)
+        .min((screen_rect.width() - 24.0).max(1.0));
+    let body_height = (screen_rect.height() - 110.0).max(1.0);
+    let predicted_height = ctx
+        .memory(|m| m.area_rect(area_id))
+        .map_or(240.0, |r| r.height());
     let modal_pos = egui::pos2(
-        (screen_rect.width() - modal_width) / 2.0,
-        (screen_rect.height() * 0.20).max(32.0),
+        screen_rect.center().x - modal_width / 2.0,
+        (screen_rect.center().y - predicted_height / 2.0).max(screen_rect.top() + 8.0),
     );
 
     let style = crate::theme_styles::ThemeStyleParams::active(ctx);
@@ -46,10 +58,10 @@ pub fn render_modal_container<R>(
             .inner_margin(Margin::same(20))
     };
 
-    let area_id = modal_id.with("window");
     let area = egui::Area::new(area_id)
         .order(Order::Foreground)
         .fade_in(false)
+        .constrain_to(screen_rect.shrink(4.0))
         .fixed_pos(modal_pos);
 
     let start_idx = ctx.graphics(|g| {
@@ -82,7 +94,11 @@ pub fn render_modal_container<R>(
                     .color(tokens.text),
             );
             prepared.content_ui.add_space(16.0);
-            let inner = add_contents(&mut prepared.content_ui);
+            let inner = egui::ScrollArea::vertical()
+                .id_salt(area_id.with("body"))
+                .max_height(body_height)
+                .show(&mut prepared.content_ui, add_contents)
+                .inner;
             crate::theme_styles::pop_glass_panel_scope(prepared.content_ui.ctx());
             let frame_resp = prepared.end(ui);
 
@@ -134,7 +150,11 @@ pub fn render_modal_container<R>(
                             .color(tokens.text),
                     );
                     ui.add_space(16.0);
-                    add_contents(ui)
+                    egui::ScrollArea::vertical()
+                        .id_salt(area_id.with("body"))
+                        .max_height(body_height)
+                        .show(ui, add_contents)
+                        .inner
                 },
             )
         };

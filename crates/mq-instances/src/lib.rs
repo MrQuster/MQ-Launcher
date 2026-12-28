@@ -1,6 +1,6 @@
 //! `mq-instances`: Isolated Minecraft instance lifecycle (`instance.toml`), directory hierarchy
 //! management (`mods/`, `config/`, `resourcepacks/`, `shaderpacks/`, `natives/`), deterministic
-//! listing, hardlink cloning, and offline `resolved_version.json` caching.
+//! listing, isolated cloning with mod JAR hardlinks, and offline `resolved_version.json` caching.
 
 #![deny(clippy::await_holding_lock)]
 
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn clone_instance_hardlinks_mods_configs_and_resolved_version_json() {
+    fn clone_instance_hardlinks_mod_jars_but_isolates_mutable_files() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let paths = MqPaths::with_root(tmp.path());
         let mgr = InstanceManager::new(paths.clone());
@@ -206,6 +206,19 @@ mod tests {
         let cfg_file = src.config_dir(&paths).join("sodium-options.json");
         fs::write(&mod_file, b"fake-sodium-jar-bytes").expect("write mod");
         fs::write(&cfg_file, b"{\"quality\":\"high\"}").expect("write config");
+
+        let world_dir = src
+            .instance_dir(&paths)
+            .join("saves")
+            .join("World")
+            .join("region");
+        fs::create_dir_all(&world_dir).unwrap();
+        let world = world_dir.join("r.0.0.mca");
+        fs::write(&world, b"original-world").unwrap();
+        let options = src.instance_dir(&paths).join("options.txt");
+        fs::write(&options, b"original-options").unwrap();
+        let mod_local_config = src.mods_dir(&paths).join("local-settings.json");
+        fs::write(&mod_local_config, b"original-mod-config").unwrap();
 
         let dummy_resolved = DummyResolvedVersion {
             id: "fabric-loader-0.16.9-1.21.1".to_owned(),
@@ -257,6 +270,57 @@ mod tests {
             .load_resolved_version("cloned-pack")
             .expect("load cloned resolved_version.json");
         assert_eq!(loaded_resolved, dummy_resolved);
+
+        // Simulate Minecraft rewriting files in place, not an atomic rename.
+        fs::write(&cloned_cfg, b"new config").unwrap();
+        assert_eq!(fs::read(&cfg_file).unwrap(), b"{\"quality\":\"high\"}");
+        let cloned_root = cloned.instance_dir(&paths);
+        fs::write(
+            cloned_root.join("saves/World/region/r.0.0.mca"),
+            b"new world",
+        )
+        .unwrap();
+        fs::write(cloned_root.join("options.txt"), b"new options").unwrap();
+        fs::write(
+            cloned_root.join("mods/local-settings.json"),
+            b"new local config",
+        )
+        .unwrap();
+        fs::write(cloned.resolved_version_json_path(&paths), b"new metadata").unwrap();
+        assert_eq!(fs::read(&world).unwrap(), b"original-world");
+        assert_eq!(fs::read(&options).unwrap(), b"original-options");
+        assert_eq!(fs::read(&mod_local_config).unwrap(), b"original-mod-config");
+        assert_eq!(
+            mgr.load_resolved_version::<DummyResolvedVersion>("source-pack")
+                .unwrap(),
+            dummy_resolved
+        );
+        assert!(mgr.clone_instance("Source Pack", "Cloned Pack").is_err());
+        assert_eq!(
+            fs::read(cloned_root.join("options.txt")).unwrap(),
+            b"new options"
+        );
+    }
+
+    #[test]
+    fn failed_clone_removes_partial_destination_and_can_be_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = MqPaths::with_root(temp.path());
+        let manager = InstanceManager::new(paths.clone());
+        let source = manager
+            .create_instance("Source", "1.21.1", ModLoaderKind::Vanilla, None)
+            .unwrap();
+        let config = source.config_dir(&paths);
+        // A regular file with the reserved config-directory name makes the
+        // destination copy fail deterministically (even as a privileged user).
+        fs::remove_dir_all(&config).unwrap();
+        fs::write(&config, b"source marker").unwrap();
+        assert!(manager.clone_instance("Source", "Broken Clone").is_err());
+        assert!(!paths.instance_dir("broken-clone").exists());
+        assert_eq!(fs::read(&config).unwrap(), b"source marker");
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        manager.clone_instance("Source", "Broken Clone").unwrap();
     }
 
     #[test]
